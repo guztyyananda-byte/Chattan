@@ -544,7 +544,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.post('/api/status', jsonUpload, requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await ensurePrincipalUser(req);
-      const type = req.body?.type === 'image' ? 'image' : 'text';
+      const rawType = typeof req.body?.type === 'string' ? req.body.type : 'text';
+      const type: 'text' | 'image' | 'video' | 'voice' | 'music' =
+        rawType === 'image' || rawType === 'video' || rawType === 'voice' || rawType === 'music'
+          ? rawType
+          : 'text';
+      const rawAudience = typeof req.body?.audience === 'string' ? req.body.audience : 'all';
+      const audience =
+        rawAudience === 'contacts' || rawAudience === 'selected' || rawAudience === 'only_me'
+          ? rawAudience
+          : 'all';
       const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
       const bgColor = typeof req.body?.bgColor === 'string' ? req.body.bgColor.trim() : '#0f766e';
       const mediaMime = typeof req.body?.mediaMime === 'string' ? req.body.mediaMime.trim() : null;
@@ -562,8 +571,34 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           return;
         }
         cleanBase64 = b64;
+      } else if (type === 'voice') {
+        const mimeBase = (mediaMime || '').split(';')[0]?.trim().toLowerCase() || '';
+        const allowedAudio = ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/mp3'];
+        if (!rawData || !allowedAudio.includes(mimeBase)) {
+          res.status(400).json({ error: 'Rekaman suara tidak valid.' });
+          return;
+        }
+        const b64 = rawData.includes(',') ? rawData.split(',')[1] ?? '' : rawData;
+        if (!b64 || Buffer.from(b64, 'base64').length > MAX_ATTACHMENT_BYTES) {
+          res.status(400).json({ error: 'Ukuran audio maksimal 2,5 MB.' });
+          return;
+        }
+        cleanBase64 = b64;
+      } else if (type === 'video') {
+        const mimeBase = (mediaMime || '').split(';')[0]?.trim().toLowerCase() || '';
+        const allowedVideo = ['video/mp4', 'video/webm', 'video/quicktime'];
+        if (!rawData || !allowedVideo.includes(mimeBase)) {
+          res.status(400).json({ error: 'Video status harus berformat MP4, WebM, atau MOV.' });
+          return;
+        }
+        const b64 = rawData.includes(',') ? rawData.split(',')[1] ?? '' : rawData;
+        if (!b64 || Buffer.from(b64, 'base64').length > 3_500_000) {
+          res.status(400).json({ error: 'Ukuran video maksimal 3,5 MB.' });
+          return;
+        }
+        cleanBase64 = b64;
       } else if (!body) {
-        res.status(400).json({ error: 'Tulis teks status terlebih dahulu.' });
+        res.status(400).json({ error: type === 'music' ? 'Pilih atau tempel link lagu Spotify.' : 'Tulis teks status terlebih dahulu.' });
         return;
       }
 
@@ -573,7 +608,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         body,
         bgColor,
         mediaData: cleanBase64,
-        mediaMime,
+        mediaMime: cleanBase64 ? mediaMime : null,
+        audience,
       });
       broadcastGlobal({ type: 'status:new', statusId: row.id, userId: user.id });
       res.status(201).json({ id: row.id });

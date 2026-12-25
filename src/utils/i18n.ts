@@ -129,7 +129,7 @@ const ID_DICT = {
 
   // Updates view
   'updates.title': 'Pembaruan',
-  'updates.subtitle': 'Status 24 jam, YouTube Shorts & saluran siaran',
+  'updates.subtitle': 'Status 24 jam, Musik Spotify, Shorts & saluran',
   'updates.statusTab': 'Status',
   'updates.shortsTab': 'Shorts',
   'updates.channelsTab': 'Saluran',
@@ -223,7 +223,7 @@ const EN_DICT: Record<TranslationKey, string> = {
 
   // Updates view
   'updates.title': 'Updates',
-  'updates.subtitle': '24-hour statuses, YouTube Shorts & broadcast channels',
+  'updates.subtitle': '24h statuses, Spotify Music, Shorts & channels',
   'updates.statusTab': 'Status',
   'updates.shortsTab': 'Shorts',
   'updates.channelsTab': 'Channels',

@@ -646,7 +646,7 @@ export async function listActiveStatuses(viewerId: number): Promise<StatusUpdate
 
 export async function createStatusUpdate(params: {
   userId: number;
-  type: 'text' | 'image';
+  type: 'text' | 'image' | 'video' | 'voice' | 'music';
   body: string;
   bgColor: string;
   mediaData?: string | null;
@@ -660,7 +660,7 @@ export async function createStatusUpdate(params: {
       .values({
         userId: params.userId,
         type: params.type,
-        body: params.body.trim().slice(0, 500),
+        body: params.body.trim().slice(0, 1200),
         bgColor: params.bgColor || '#0f766e',
         mediaData: params.mediaData ?? null,
         mediaMime: params.mediaMime ?? null,

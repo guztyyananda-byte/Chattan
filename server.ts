@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -52,6 +53,7 @@ import {
 import { getMemberRole, recordUserSession } from './src/db/queriesSocial.ts';
 import { registerSocialRoutes } from './src/server/socialRoutes.ts';
 import { registerAdminRoutes } from './src/server/adminRoutes.ts';
+import { registerSpotifyRoutes } from './src/server/spotifyRoutes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,6 +62,7 @@ const isProduction = process.env['NODE_ENV'] === 'production';
 
 const app = express();
 app.set('trust proxy', 1);
+app.use(cookieParser());
 const jsonSmall = express.json({ limit: '64kb' });
 const jsonUpload = express.json({ limit: '5mb' });
 
@@ -952,6 +955,8 @@ registerAdminRoutes(app, {
   getOnlineUserIds,
   broadcastGlobal,
 });
+
+registerSpotifyRoutes(app);
 
 // HTTP + WebSocket Server
 const server = http.createServer(app);
