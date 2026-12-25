@@ -158,20 +158,20 @@ async function requireAdmin(
 }
 
 export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
-  // Status check (never leaks hashes, salts, or env values)
+  // Status check (never leaks hashes, salts, or env values). DB row takes precedence over env fallback.
   app.get('/api/admin/status', async (_req, res) => {
     try {
-      const envPasscode = getEnvAdminPasscode();
-      if (envPasscode) {
-        res.json({ configured: true, source: 'env', usernameHint: 'admin' });
-        return;
-      }
       const [existing] = await db
         .select({ username: adminCredentials.username })
         .from(adminCredentials)
         .limit(1);
       if (existing) {
         res.json({ configured: true, source: 'db', usernameHint: existing.username });
+        return;
+      }
+      const envPasscode = getEnvAdminPasscode();
+      if (envPasscode) {
+        res.json({ configured: true, source: 'env', usernameHint: 'admin' });
         return;
       }
       res.json({ configured: false, source: 'none', usernameHint: null });
@@ -261,6 +261,28 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         return;
       }
 
+      const [cred] = await db.select().from(adminCredentials).limit(1);
+      if (cred) {
+        const candidateBuf = hashPasswordScrypt(password, cred.salt);
+        const storedBuf = Buffer.from(cred.passwordHash, 'hex');
+        const passwordOk =
+          candidateBuf.length === storedBuf.length &&
+          crypto.timingSafeEqual(candidateBuf, storedBuf);
+        const usernameOk =
+          !rawUsername || rawUsername.toLowerCase() === cred.username.toLowerCase();
+
+        if (!passwordOk || !usernameOk) {
+          recordFailedLogin(clientKey);
+          res.status(401).json({ error: 'Kode PIN admin tidak cocok.' });
+          return;
+        }
+
+        clearFailedLogin(clientKey);
+        const token = issueAdminSessionToken({ username: cred.username, source: 'db' });
+        res.json({ token, admin: { username: cred.username, source: 'db' } });
+        return;
+      }
+
       const envPasscode = getEnvAdminPasscode();
       if (envPasscode) {
         if (!safeEqualStrings(password, envPasscode)) {
@@ -275,34 +297,97 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
         return;
       }
 
-      const [cred] = await db.select().from(adminCredentials).limit(1);
-      if (!cred) {
-        res.status(409).json({
-          error: 'Akun admin belum dibuat. Silakan buat akun admin pertama terlebih dahulu.',
-        });
-        return;
-      }
-
-      const candidateBuf = hashPasswordScrypt(password, cred.salt);
-      const storedBuf = Buffer.from(cred.passwordHash, 'hex');
-      const passwordOk =
-        candidateBuf.length === storedBuf.length &&
-        crypto.timingSafeEqual(candidateBuf, storedBuf);
-      const usernameOk =
-        !rawUsername || rawUsername.toLowerCase() === cred.username.toLowerCase();
-
-      if (!passwordOk || !usernameOk) {
-        recordFailedLogin(clientKey);
-        res.status(401).json({ error: 'Kode PIN admin tidak cocok.' });
-        return;
-      }
-
-      clearFailedLogin(clientKey);
-      const token = issueAdminSessionToken({ username: cred.username, source: 'db' });
-      res.json({ token, admin: { username: cred.username, source: 'db' } });
+      res.status(409).json({
+        error: 'Akun admin belum dibuat. Silakan buat akun admin pertama terlebih dahulu.',
+      });
     } catch (err) {
       console.error('POST /api/admin/login error:', err);
       res.status(500).json({ error: 'Gagal memproses login admin.' });
+    }
+  });
+
+  // Authenticated in-panel Admin PIN change (requires current PIN verification)
+  app.post('/api/admin/change-pin', requireAdmin, async (req: AdminRequest, res) => {
+    const clientKey = `pin-change:${getClientKey(req)}`;
+    if (!checkLoginRateLimit(clientKey)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan gagal. Silakan tunggu beberapa menit.',
+      });
+      return;
+    }
+
+    try {
+      const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
+      const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
+      const confirmPin =
+        typeof req.body?.confirmPin === 'string' ? req.body.confirmPin.trim() : newPin;
+
+      if (!currentPin) {
+        res.status(400).json({ error: 'Masukkan kode PIN saat ini.' });
+        return;
+      }
+      if (newPin.length < 6 || newPin.length > 256) {
+        res.status(400).json({ error: 'PIN baru harus terdiri dari 6 hingga 256 karakter.' });
+        return;
+      }
+      if (newPin !== confirmPin) {
+        res.status(400).json({ error: 'Konfirmasi PIN baru tidak cocok.' });
+        return;
+      }
+      if (safeEqualStrings(currentPin, newPin)) {
+        res.status(400).json({ error: 'PIN baru harus berbeda dari PIN saat ini.' });
+        return;
+      }
+
+      const [existing] = await db.select().from(adminCredentials).limit(1);
+      let currentOk = false;
+      if (existing) {
+        const candidateBuf = hashPasswordScrypt(currentPin, existing.salt);
+        const storedBuf = Buffer.from(existing.passwordHash, 'hex');
+        currentOk =
+          candidateBuf.length === storedBuf.length &&
+          crypto.timingSafeEqual(candidateBuf, storedBuf);
+      } else {
+        const envPasscode = getEnvAdminPasscode();
+        if (envPasscode) {
+          currentOk = safeEqualStrings(currentPin, envPasscode);
+        }
+      }
+
+      if (!currentOk) {
+        recordFailedLogin(clientKey);
+        res.status(401).json({ error: 'PIN saat ini tidak cocok.' });
+        return;
+      }
+
+      const nextSalt = crypto.randomBytes(16).toString('hex');
+      const nextHash = hashPasswordScrypt(newPin, nextSalt).toString('hex');
+      const nextUsername = existing?.username || req.adminUsername || 'admin';
+
+      if (existing) {
+        await db
+          .update(adminCredentials)
+          .set({
+            passwordHash: nextHash,
+            salt: nextSalt,
+            updatedAt: new Date(),
+          })
+          .where(eq(adminCredentials.id, existing.id));
+      } else {
+        await db.insert(adminCredentials).values({
+          username: nextUsername,
+          passwordHash: nextHash,
+          salt: nextSalt,
+        });
+      }
+
+      clearFailedLogin(clientKey);
+      clearFailedLogin(getClientKey(req));
+      const token = issueAdminSessionToken({ username: nextUsername, source: 'db' });
+      res.json({ ok: true, token, admin: { username: nextUsername, source: 'db' } });
+    } catch (err) {
+      console.error('POST /api/admin/change-pin error:', err);
+      res.status(500).json({ error: 'Gagal memperbarui PIN admin.' });
     }
   });
 

@@ -97,6 +97,16 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
   const [fVerified, setFVerified] = useState(false);
   const [fSuspended, setFSuspended] = useState(false);
 
+  // Change PIN modal state
+  const [changePinOpen, setChangePinOpen] = useState(false);
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [newPinInput, setNewPinInput] = useState('');
+  const [confirmNewPinInput, setConfirmNewPinInput] = useState('');
+  const [showCurrentPin, setShowCurrentPin] = useState(false);
+  const [showNewPin, setShowNewPin] = useState(false);
+  const [pinSaving, setPinSaving] = useState(false);
+  const [pinError, setPinError] = useState<string | null>(null);
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -398,6 +408,95 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
     }
   };
 
+  const openChangePinModal = () => {
+    setCurrentPinInput('');
+    setNewPinInput('');
+    setConfirmNewPinInput('');
+    setShowCurrentPin(false);
+    setShowNewPin(false);
+    setPinError(null);
+    setChangePinOpen(true);
+  };
+
+  const handleChangePinSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setPinError(null);
+
+    const cur = currentPinInput.trim();
+    const next = newPinInput.trim();
+    const conf = confirmNewPinInput.trim();
+
+    if (!cur) {
+      setPinError(isEn ? 'Enter your current PIN.' : 'Masukkan kode PIN saat ini.');
+      return;
+    }
+    if (next.length < 6 || next.length > 256) {
+      setPinError(
+        isEn
+          ? 'New PIN must be between 6 and 256 characters.'
+          : 'PIN baru harus terdiri dari 6 hingga 256 karakter.',
+      );
+      return;
+    }
+    if (next !== conf) {
+      setPinError(isEn ? 'New PIN confirmation does not match.' : 'Konfirmasi PIN baru tidak cocok.');
+      return;
+    }
+    if (cur === next) {
+      setPinError(
+        isEn
+          ? 'New PIN must be different from the current PIN.'
+          : 'PIN baru harus berbeda dari PIN saat ini.',
+      );
+      return;
+    }
+
+    setPinSaving(true);
+    try {
+      const res = await fetch('/api/admin/change-pin', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          currentPin: cur,
+          newPin: next,
+          confirmPin: conf,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        token?: string;
+        admin?: { username: string; source: 'db' };
+        error?: string;
+      };
+      if (!res.ok) {
+        setPinError(data.error || (isEn ? 'Failed to change admin PIN.' : 'Gagal mengganti PIN admin.'));
+        return;
+      }
+      if (data.token) {
+        setAdminToken(data.token);
+      }
+      if (data.admin?.username) {
+        setAdminUsername(data.admin.username);
+      }
+      setStatus((prev) =>
+        prev ? { ...prev, configured: true, source: 'db' } : { configured: true, source: 'db', usernameHint: 'admin' },
+      );
+      setChangePinOpen(false);
+      setCurrentPinInput('');
+      setNewPinInput('');
+      setConfirmNewPinInput('');
+      showToast(isEn ? 'Admin PIN updated successfully.' : 'PIN admin berhasil diperbarui.');
+    } catch {
+      setPinError(isEn ? 'Connection error. Try again.' : 'Gagal terhubung ke server. Coba lagi.');
+    } finally {
+      setPinSaving(false);
+    }
+  };
+
   const filteredUsers = useMemo(
     () => filterAdminUsers(users, searchQuery, filter),
     [users, searchQuery, filter],
@@ -422,26 +521,30 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
     >
       <div className="relative flex h-dvh sm:h-[90vh] w-full max-w-5xl flex-col overflow-hidden sm:rounded-[26px] bg-[#F2F2F7] dark:bg-black border border-black/[0.08] dark:border-white/[0.12] shadow-2xl">
         {/* Top bar */}
-        <header className="ios-glass flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-black/[0.08] dark:border-white/[0.12] shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px] ios-accent-bg text-white shadow-xs">
-              <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+        <header className="ios-glass flex items-center justify-between gap-2 sm:gap-3 px-3.5 sm:px-6 py-3 sm:py-3.5 border-b border-black/[0.08] dark:border-white/[0.12] shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <span className="inline-flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-[10px] sm:rounded-[11px] ios-accent-bg text-white shadow-xs">
+              <ShieldCheck className="h-4.5 w-4.5 sm:h-5 sm:w-5" aria-hidden="true" />
             </span>
             <div className="min-w-0">
-              <h2 className="text-[16px] font-bold tracking-tight text-black dark:text-white truncate">
+              <h2 className="text-[15px] sm:text-[16px] font-bold tracking-tight text-black dark:text-white truncate">
                 {isEn ? 'Admin Panel' : 'Panel Admin'}
               </h2>
-              <p className="text-[11.5px] text-[#6D6D72] dark:text-[#AEAEB2] truncate">
-                {adminToken
-                  ? `${isEn ? 'Signed in as' : 'Masuk sebagai'} @${adminUsername}`
-                  : isEn
-                    ? 'Manage users, IDs, live online status & roles'
-                    : 'Kelola pengguna, ID akun, status online & peran'}
+              <p className="text-[11px] sm:text-[11.5px] text-[#6D6D72] dark:text-[#AEAEB2] truncate">
+                {adminToken ? (
+                  <>
+                    <span className="hidden sm:inline">{isEn ? 'Signed in as ' : 'Masuk sebagai '}</span>@{adminUsername}
+                  </>
+                ) : isEn ? (
+                  'Manage users, IDs, live online status & roles'
+                ) : (
+                  'Kelola pengguna, ID akun, status online & peran'
+                )}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {adminToken && (
               <>
                 <button
@@ -449,14 +552,25 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                   onClick={() => void loadOverview(adminToken, true)}
                   title={isEn ? 'Refresh' : 'Segarkan'}
                   aria-label={isEn ? 'Refresh users' : 'Segarkan daftar pengguna'}
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-black dark:text-white hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
+                  className="inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-black dark:text-white hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
                 >
-                  <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${refreshing ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={openChangePinModal}
+                  title={isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
+                  aria-label={isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
+                  className="inline-flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] sm:px-3 text-[12.5px] font-semibold text-black dark:text-white hover:bg-black/[0.1] dark:hover:bg-white/[0.14] active:scale-95 transition-all cursor-pointer"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{isEn ? 'PIN' : 'Ganti PIN'}</span>
                 </button>
                 <button
                   type="button"
                   onClick={openCreateModal}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full ios-accent-bg px-3 text-[12.5px] font-semibold text-white active:scale-95 transition-all cursor-pointer shadow-xs"
+                  aria-label={isEn ? 'Add User' : 'Akun Baru'}
+                  className="inline-flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-full ios-accent-bg sm:px-3 text-[12.5px] font-semibold text-white active:scale-95 transition-all cursor-pointer shadow-xs"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span className="hidden sm:inline">{isEn ? 'Add User' : 'Akun Baru'}</span>
@@ -469,9 +583,12 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                     setStats(EMPTY_STATS);
                     void loadStatus();
                   }}
-                  className="inline-flex h-9 items-center rounded-full bg-red-500/10 px-3 text-[12px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/15 transition-colors cursor-pointer"
+                  title={isEn ? 'Lock' : 'Keluar'}
+                  aria-label={isEn ? 'Lock admin panel' : 'Keluar panel admin'}
+                  className="inline-flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1 rounded-full bg-red-500/10 sm:px-3 text-[12px] font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/15 transition-colors cursor-pointer"
                 >
-                  {isEn ? 'Lock' : 'Keluar'}
+                  <Lock className="h-3.5 w-3.5 sm:hidden" />
+                  <span className="hidden sm:inline">{isEn ? 'Lock' : 'Keluar'}</span>
                 </button>
               </>
             )}
@@ -479,9 +596,9 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
               type="button"
               onClick={onClose}
               aria-label={isEn ? 'Close admin panel' : 'Tutup panel admin'}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-black dark:text-white hover:bg-black/[0.12] dark:hover:bg-white/[0.16] transition-colors cursor-pointer"
+              className="inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-black dark:text-white hover:bg-black/[0.12] dark:hover:bg-white/[0.16] transition-colors cursor-pointer"
             >
-              <X className="h-4.5 w-4.5" />
+              <X className="h-4 w-4 sm:h-4.5 sm:w-4.5" />
             </button>
           </div>
         </header>
@@ -1237,6 +1354,149 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                 </button>
               </div>
             </div>
+          </div>
+        )}
+        {/* Change Admin PIN modal */}
+        {changePinOpen && (
+          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+            <form
+              onSubmit={(e) => void handleChangePinSubmit(e)}
+              className="w-full max-w-sm ios-grouped-card p-5 shadow-2xl space-y-3.5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] ios-accent-soft ios-accent-text">
+                    <KeyRound className="h-5 w-5" />
+                  </span>
+                  <div>
+                    <h3 className="text-[15.5px] font-bold text-black dark:text-white">
+                      {isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
+                    </h3>
+                    <p className="text-[11.5px] text-[#8E8E93]">
+                      {isEn ? 'Stored securely as a hash in database' : 'Disimpan ter-hash aman di database'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setChangePinOpen(false)}
+                  aria-label={isEn ? 'Close change PIN dialog' : 'Tutup dialog ganti PIN'}
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-[#6D6D72] dark:text-[#AEAEB2] cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              {pinError && (
+                <div className="rounded-[10px] bg-red-500/10 border border-red-500/20 px-3 py-2 text-[12px] font-medium text-red-600 dark:text-red-400">
+                  {pinError}
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
+                  {isEn ? 'Current PIN' : 'PIN Saat Ini'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showCurrentPin ? 'text' : 'password'}
+                    value={currentPinInput}
+                    onChange={(e) => setCurrentPinInput(e.target.value)}
+                    placeholder={isEn ? 'Enter current PIN' : 'Masukkan PIN saat ini'}
+                    autoComplete="current-password"
+                    className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] pl-3 pr-10 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentPin((v) => !v)}
+                    aria-label={showCurrentPin ? 'Hide PIN' : 'Show PIN'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
+                  >
+                    {showCurrentPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
+                    {isEn ? 'New PIN' : 'PIN Baru'}
+                  </label>
+                  <span className="text-[11px] font-medium text-[#8E8E93] tabular-nums">
+                    {newPinInput.trim().length} {isEn ? 'chars' : 'digit'}
+                  </span>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showNewPin ? 'text' : 'password'}
+                    value={newPinInput}
+                    onChange={(e) => setNewPinInput(e.target.value)}
+                    placeholder={isEn ? 'Minimum 6 digits/characters' : 'Minimal 6 digit/karakter'}
+                    autoComplete="new-password"
+                    className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] pl-3 pr-10 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPin((v) => !v)}
+                    aria-label={showNewPin ? 'Hide new PIN' : 'Show new PIN'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
+                  >
+                    {showNewPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
+                    {isEn ? 'Confirm New PIN' : 'Konfirmasi PIN Baru'}
+                  </label>
+                  {confirmNewPinInput.length > 0 && (
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        newPinInput.trim() === confirmNewPinInput.trim()
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-red-500'
+                      }`}
+                    >
+                      {newPinInput.trim() === confirmNewPinInput.trim()
+                        ? isEn
+                          ? 'Match'
+                          : 'Cocok'
+                        : isEn
+                          ? 'Mismatch'
+                          : 'Belum cocok'}
+                    </span>
+                  )}
+                </div>
+                <input
+                  type={showNewPin ? 'text' : 'password'}
+                  value={confirmNewPinInput}
+                  onChange={(e) => setConfirmNewPinInput(e.target.value)}
+                  placeholder={isEn ? 'Repeat new PIN' : 'Ulangi PIN baru'}
+                  autoComplete="new-password"
+                  className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] px-3 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setChangePinOpen(false)}
+                  className="flex-1 h-10 rounded-[12px] bg-black/[0.06] dark:bg-white/[0.1] text-xs font-semibold text-black dark:text-white cursor-pointer"
+                >
+                  {isEn ? 'Cancel' : 'Batal'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={pinSaving}
+                  className="flex-1 h-10 rounded-[12px] ios-accent-bg text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs"
+                >
+                  {pinSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  {isEn ? 'Save PIN' : 'Simpan PIN'}
+                </button>
+              </div>
+            </form>
           </div>
         )}
       </div>
