@@ -1421,20 +1421,6 @@ wss.on('close', () => {
 });
 
 async function start(): Promise<void> {
-  // Ensure user_locations table exists idempotently
-  await createPool().query(`
-    CREATE TABLE IF NOT EXISTS user_locations (
-      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-      lat DOUBLE PRECISION NOT NULL,
-      lng DOUBLE PRECISION NOT NULL,
-      accuracy DOUBLE PRECISION,
-      label TEXT NOT NULL DEFAULT '',
-      note TEXT NOT NULL DEFAULT '',
-      is_sharing BOOLEAN NOT NULL DEFAULT true,
-      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
-    );
-  `).catch((err) => console.error('ensure user_locations failed:', err));
-
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false },
