@@ -53,7 +53,10 @@ import {
 import { getMemberRole, recordUserSession } from './src/db/queriesSocial.ts';
 import { registerSocialRoutes } from './src/server/socialRoutes.ts';
 import { registerAdminRoutes } from './src/server/adminRoutes.ts';
-import { registerSpotifyRoutes } from './src/server/spotifyRoutes.ts';
+import { registerLiveRoutes } from './src/server/liveRoutes.ts';
+import { registerInstagramRoutes } from './src/server/instagramRoutes.ts';
+import { formatReverseGeocodeLabel, type GeocodeResultLike } from './src/utils/locationAccuracy.ts';
+import { isValidLatLng } from './src/utils/locationShorts.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -72,6 +75,7 @@ app.use((req, res, next) => {
     req.method === 'POST' &&
     (req.path.endsWith('/upload') ||
       req.path === '/api/status' ||
+      req.path === '/api/status/upload' ||
       req.path.endsWith('/posts'))
   ) {
     next();
@@ -940,6 +944,73 @@ app.delete('/api/locations/me', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+// Server-side reverse geocode proxy (avoids browser CORS trap) with short in-memory cache
+const reverseGeocodeCache = new Map<
+  string,
+  { label: string | null; formattedAddress: string | null; expiresAt: number }
+>();
+
+app.get('/api/locations/reverse-geocode', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const lat = Number(req.query['lat']);
+    const lng = Number(req.query['lng']);
+    if (!isValidLatLng(lat, lng)) {
+      res.status(400).json({ error: 'Koordinat tidak valid.' });
+      return;
+    }
+
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const cached = reverseGeocodeCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({ label: cached.label, formattedAddress: cached.formattedAddress });
+      return;
+    }
+
+    const apiKey = String(
+      process.env['GOOGLE_MAPS_API_KEY'] || process.env['VITE_GOOGLE_MAPS_API_KEY'] || '',
+    ).trim();
+    if (!apiKey) {
+      res.json({ label: null, formattedAddress: null });
+      return;
+    }
+
+    const url = new URL('https://maps.googleapis.com/maps/api/geocode/json');
+    url.searchParams.set('latlng', `${lat.toFixed(6)},${lng.toFixed(6)}`);
+    url.searchParams.set('language', 'id');
+    url.searchParams.set('region', 'id');
+    url.searchParams.set('key', apiKey);
+
+    const response = await fetch(url.toString(), { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) {
+      res.json({ label: null, formattedAddress: null });
+      return;
+    }
+
+    const data = (await response.json()) as {
+      status?: string;
+      results?: GeocodeResultLike[];
+    };
+    const first = data.status === 'OK' ? data.results?.[0] : undefined;
+    const label = formatReverseGeocodeLabel(first);
+    const formattedAddress = first?.formatted_address?.trim() || null;
+
+    if (reverseGeocodeCache.size > 500) {
+      const oldestKey = reverseGeocodeCache.keys().next().value;
+      if (oldestKey) reverseGeocodeCache.delete(oldestKey);
+    }
+    reverseGeocodeCache.set(cacheKey, {
+      label,
+      formattedAddress,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    res.json({ label, formattedAddress });
+  } catch (error) {
+    console.warn('GET /api/locations/reverse-geocode fallback:', error);
+    res.json({ label: null, formattedAddress: null });
+  }
+});
+
 // Mount extended personal messaging routes (Status, Channels, Communities, Calls, Polls, Events, Settings, AI)
 registerSocialRoutes(app, {
   jsonUpload,
@@ -956,7 +1027,15 @@ registerAdminRoutes(app, {
   broadcastGlobal,
 });
 
-registerSpotifyRoutes(app);
+registerLiveRoutes(app, {
+  ensurePrincipalUser,
+  broadcastGlobal,
+  getLiveViewerCount,
+  getLiveViewerUserIds,
+  jsonUpload,
+});
+
+registerInstagramRoutes(app);
 
 // HTTP + WebSocket Server
 const server = http.createServer(app);
@@ -968,6 +1047,7 @@ interface ClientConnection {
   uid: string;
   displayName: string;
   roomId: number | null;
+  liveStreamId: number | null;
   isAlive: boolean;
 }
 
@@ -986,6 +1066,23 @@ function getOnlineUserIds(): number[] {
     if (c.userId > 0) ids.add(c.userId);
   }
   return Array.from(ids);
+}
+
+function getLiveViewerUserIds(streamId: number): number[] {
+  const ids = new Set<number>();
+  for (const c of clients) {
+    if (c.userId > 0 && c.liveStreamId === streamId) ids.add(c.userId);
+  }
+  return Array.from(ids);
+}
+
+function getLiveViewerCount(streamId: number): number {
+  return getLiveViewerUserIds(streamId).length;
+}
+
+function broadcastLiveViewers(streamId: number): void {
+  const viewerCount = getLiveViewerCount(streamId);
+  broadcastGlobal({ type: 'live:viewers', streamId, viewerCount });
 }
 
 function broadcastGlobal(payload: unknown): void {
@@ -1101,6 +1198,7 @@ wss.on('connection', (ws) => {
     uid: '',
     displayName: '',
     roomId: null,
+    liveStreamId: null,
     isAlive: true,
   };
 
@@ -1368,6 +1466,28 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    if (eventType === 'live:join') {
+      if (conn.userId <= 0) return;
+      const streamId = Number(data['streamId']);
+      if (!Number.isInteger(streamId) || streamId <= 0) return;
+      const prevStreamId = conn.liveStreamId;
+      conn.liveStreamId = streamId;
+      if (prevStreamId && prevStreamId !== streamId) {
+        broadcastLiveViewers(prevStreamId);
+      }
+      broadcastLiveViewers(streamId);
+      return;
+    }
+
+    if (eventType === 'live:leave') {
+      const prevStreamId = conn.liveStreamId;
+      conn.liveStreamId = null;
+      if (prevStreamId) {
+        broadcastLiveViewers(prevStreamId);
+      }
+      return;
+    }
+
     if (eventType === 'profile:updated') {
       const displayName =
         typeof data['displayName'] === 'string' ? data['displayName'].trim().slice(0, 60) : '';
@@ -1399,6 +1519,11 @@ wss.on('connection', (ws) => {
     clients.delete(conn);
     if (conn.roomId && conn.userId > 0) {
       clearUserTyping(conn.roomId, conn.userId);
+    }
+    if (conn.liveStreamId) {
+      const closedStreamId = conn.liveStreamId;
+      conn.liveStreamId = null;
+      broadcastLiveViewers(closedStreamId);
     }
     broadcastPresence();
   });

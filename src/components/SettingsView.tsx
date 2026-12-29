@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase';
+import { BubbleColorCustomizer } from './BubbleColorCustomizer';
 import type {
   StorageStatsDTO,
   UserPrivacySettingsDTO,
@@ -48,10 +49,17 @@ import {
   type WallpaperPresetKey,
 } from '../utils/iosPreferences';
 import {
+  KEYBOARD_SWITCH_OPTIONS,
   SOUND_CATEGORIES,
   SOUND_TONE_OPTIONS,
+  classifyKeyKind,
   filterSoundTones,
+  getKeyboardSwitchOption,
+  getSoundToneOption,
+  playMechKeySound,
+  playMechPreviewBurst,
   playPreviewTone,
+  type KeyboardSwitchType,
   type SoundCategory,
   type SoundPreferences,
   type SoundTone,
@@ -60,7 +68,9 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { LANGUAGE_OPTIONS, type TranslationKey } from '../utils/i18n';
 import type { ThemeMode } from '../utils/theme';
 import { Avatar } from './Avatar';
+import { ChatDataCenter } from './ChatDataCenter';
 import { IosToggle } from './IosToggle';
+import { NontonFilmButton } from './NontonFilmButton';
 
 interface SettingsViewProps {
   user: UserProfile;
@@ -75,6 +85,8 @@ interface SettingsViewProps {
   onLockNow: () => void;
   onUserUpdated: (user: UserProfile) => void;
   onSettingsChanged: (settings: UserPrivacySettingsDTO) => void;
+  onJumpToRoom?: (roomId: number) => void;
+  onRoomsUpdated?: () => void;
   onLogout: () => void;
 }
 
@@ -190,6 +202,8 @@ export function SettingsView({
   onLockNow,
   onUserUpdated,
   onSettingsChanged,
+  onJumpToRoom,
+  onRoomsUpdated,
   onLogout,
 }: SettingsViewProps) {
   const { language, setLanguage, t } = useLanguage();
@@ -218,6 +232,7 @@ export function SettingsView({
   const [toast, setToast] = useState<string | null>(null);
   const [soundCategory, setSoundCategory] = useState<'Semua' | SoundCategory>('Semua');
   const [previewingTone, setPreviewingTone] = useState<SoundTone | null>(null);
+  const [mechTestText, setMechTestText] = useState('');
 
   const toastTimerRef = useRef<number | null>(null);
   const previewTimerRef = useRef<number | null>(null);
@@ -461,10 +476,13 @@ export function SettingsView({
     'tampilan tema iphone gelap terang sistem otomatis aksen warna biru hijau pink indigo orange wallpaper latar belakang font ukuran teks gelembung kaca glass animasi efek motion appearance theme',
   );
   const showChats = matches(
-    'obrolan chat kirim enter timestamp waktu arsip media foto bintang starred cadangan backup json ekspor chats',
+    'obrolan chat kirim enter timestamp waktu arsip media foto bintang starred cadangan backup json ekspor transfer impor pulihkan riwayat history pemrosesan analisis transkrip chats',
+  );
+  const showEntertainment = matches(
+    'hiburan nonton film bioskop lk21 streaming movie cinema hiburan',
   );
   const showNotifications = matches(
-    'notifikasi suara efek nada dering tri-tone note aurora bamboo chord tetesan air pulse chime lonceng bel pop volume getar haptic pratinjau jangan ganggu dnd browser desktop notifications sound',
+    'notifikasi suara bisukan mute senyap nonaktifkan efek nada dering tri-tone note aurora bamboo chord tetesan air pulse chime lonceng bel pop volume getar haptic pratinjau jangan ganggu dnd browser desktop keyboard mekanik ketik switch blue brown red thock clicky tactile linear notifications sound',
   );
   const showCalls = matches(
     'suara panggilan audio mikrofon speaker agora gema echo bising noise gain hemat data kuota perangkat calls',
@@ -485,6 +503,7 @@ export function SettingsView({
     !showLanguage &&
     !showAppearance &&
     !showChats &&
+    !showEntertainment &&
     !showNotifications &&
     !showCalls &&
     !showPrivacy &&
@@ -906,7 +925,7 @@ export function SettingsView({
                       Hai! Sudah lihat tampilan iPhone baru?
                     </div>
                     <div
-                      className={`self-end max-w-[82%] rounded-[16px] rounded-br-[5px] ios-accent-bg px-3 py-1.5 text-white ${
+                      className={`self-end max-w-[82%] rounded-[16px] rounded-br-[5px] ios-bubble-sent px-3 py-1.5 ${
                         FONT_SCALE_OPTIONS.find((f) => f.key === iosPrefs.fontScale)?.sampleClass ?? 'text-[14px]'
                       }`}
                     >
@@ -942,6 +961,20 @@ export function SettingsView({
                     })}
                   </div>
                 </div>
+
+                <RowDivider />
+
+                {/* Bubble Gradient Color Customizer */}
+                <BubbleColorCustomizer
+                  variant="inline"
+                  value={iosPrefs.bubbleGradient}
+                  bubbleStyle={iosPrefs.bubbleStyle}
+                  fontScale={iosPrefs.fontScale}
+                  accentHex={activeAccent.hex}
+                  onChange={(next) => {
+                    updateIosPref('bubbleGradient', next, 'Tema gradien gelembung pesan diperbarui.');
+                  }}
+                />
 
                 <RowDivider />
 
@@ -1052,13 +1085,29 @@ export function SettingsView({
                       <Download className="h-4 w-4" />
                     </IosIconTile>
                     <div>
-                      <div className="text-[15px] text-[#000000] dark:text-white">Ekspor Cadangan Obrolan</div>
-                      <div className="text-[12px] text-[#8E8E93]">Unduh seluruh riwayat dalam format JSON</div>
+                      <div className="text-[15px] text-[#000000] dark:text-white">Unduh Cepat Cadangan JSON</div>
+                      <div className="text-[12px] text-[#8E8E93]">Cadangkan seluruh pesan &amp; pengaturan sekaligus</div>
                     </div>
                   </div>
                   <ChevronRight className="h-4 w-4 text-[#C7C7CC] dark:text-[#636366]" />
                 </button>
               </div>
+
+              <div className="mt-3">
+                <ChatDataCenter
+                  onNotify={notify}
+                  onJumpToRoom={onJumpToRoom}
+                  onRoomsUpdated={onRoomsUpdated}
+                />
+              </div>
+            </section>
+          )}
+
+          {/* Hiburan & Film */}
+          {showEntertainment && (
+            <section>
+              <SectionLabel title="Hiburan & Film" />
+              <NontonFilmButton variant="card" />
             </section>
           )}
 
@@ -1101,6 +1150,67 @@ export function SettingsView({
                 <RowDivider />
 
                 <div className="px-4 py-3 space-y-3">
+                  {/* Quick Mute / Active Tone Status Banner */}
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3 py-2.5 border transition-colors ${
+                      soundPrefs.enabled && !iosPrefs.doNotDisturb && soundPrefs.volume > 0
+                        ? 'border-[#34C759]/25 bg-[#34C759]/8'
+                        : 'border-[#FF9500]/30 bg-[#FF9500]/10'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {soundPrefs.enabled && !iosPrefs.doNotDisturb && soundPrefs.volume > 0 ? (
+                        <Volume2 className="h-4 w-4 shrink-0 text-[#34C759]" />
+                      ) : (
+                        <VolumeX className="h-4 w-4 shrink-0 text-[#FF9500]" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-black dark:text-white truncate">
+                          {iosPrefs.doNotDisturb
+                            ? 'Jangan Ganggu Aktif (Suara Disenyapkan)'
+                            : !soundPrefs.enabled || soundPrefs.volume === 0
+                              ? 'Suara Notifikasi Dinonaktifkan'
+                              : `Nada Aktif: ${getSoundToneOption(soundPrefs.tone).label}`}
+                        </div>
+                        <div className="text-[11px] text-[#6D6D72] dark:text-[#AEAEB2]">
+                          {soundPrefs.enabled && !iosPrefs.doNotDisturb && soundPrefs.volume > 0
+                            ? 'Ketuk nada di bawah untuk mengganti & mendengar pratinjau'
+                            : 'Aktifkan kembali kapan saja dengan satu ketukan'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const willEnable = !soundPrefs.enabled || iosPrefs.doNotDisturb || soundPrefs.volume === 0;
+                        if (iosPrefs.doNotDisturb && willEnable) {
+                          onChangeIosPrefs({ ...iosPrefs, doNotDisturb: false });
+                        }
+                        onChangeSoundPrefs({
+                          ...soundPrefs,
+                          enabled: willEnable,
+                          volume: willEnable && soundPrefs.volume === 0 ? 0.65 : soundPrefs.volume,
+                        });
+                        notify(willEnable ? 'Suara notifikasi diaktifkan.' : 'Suara notifikasi dibisukan.');
+                      }}
+                      className={`inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-semibold cursor-pointer transition-all active:scale-95 ${
+                        soundPrefs.enabled && !iosPrefs.doNotDisturb && soundPrefs.volume > 0
+                          ? 'bg-black/[0.08] dark:bg-white/[0.12] text-black dark:text-white hover:bg-[#FF3B30]/15 hover:text-[#FF3B30]'
+                          : 'bg-[#34C759] text-white shadow-xs'
+                      }`}
+                    >
+                      {soundPrefs.enabled && !iosPrefs.doNotDisturb && soundPrefs.volume > 0 ? (
+                        <>
+                          <VolumeX className="h-3.5 w-3.5" /> Bisukan
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="h-3.5 w-3.5" /> Aktifkan
+                        </>
+                      )}
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-[14px] font-semibold text-[#000000] dark:text-white">
@@ -1211,6 +1321,143 @@ export function SettingsView({
                       );
                     })}
                   </div>
+                </div>
+
+                <RowDivider />
+
+                {/* Efek Suara Keyboard Mekanik */}
+                <div className="px-4 py-3 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <IosIconTile bg="bg-[#5856D6]">
+                        <Keyboard className="h-4 w-4" />
+                      </IosIconTile>
+                      <div className="min-w-0">
+                        <div className="text-[15px] text-[#000000] dark:text-white">
+                          Suara Keyboard Mekanik
+                        </div>
+                        <div className="text-[12px] text-[#8E8E93]">
+                          Efek ketikan switch mekanik saat mengetik pesan di obrolan
+                        </div>
+                      </div>
+                    </div>
+                    <IosToggle
+                      checked={soundPrefs.mechKeyboardEnabled}
+                      onChange={(next) => {
+                        updateSoundPref(
+                          'mechKeyboardEnabled',
+                          next,
+                          next
+                            ? `Keyboard mekanik aktif (${getKeyboardSwitchOption(soundPrefs.mechKeyboardSwitch).label}).`
+                            : 'Suara keyboard mekanik dimatikan.',
+                        );
+                        if (next) {
+                          playMechPreviewBurst(soundPrefs.mechKeyboardSwitch, soundPrefs.mechKeyboardVolume);
+                        }
+                      }}
+                      ariaLabel="Aktifkan suara keyboard mekanik"
+                    />
+                  </div>
+
+                  {soundPrefs.mechKeyboardEnabled && (
+                    <div className="pl-0 sm:pl-[41px] space-y-3 pt-0.5">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        {KEYBOARD_SWITCH_OPTIONS.map((sw) => {
+                          const selected = soundPrefs.mechKeyboardSwitch === sw.key;
+                          return (
+                            <button
+                              key={sw.key}
+                              type="button"
+                              onClick={() => {
+                                updateSoundPref('mechKeyboardSwitch', sw.key as KeyboardSwitchType);
+                                playMechPreviewBurst(sw.key, soundPrefs.mechKeyboardVolume);
+                              }}
+                              className={`flex flex-col items-start rounded-[12px] px-3 py-2 text-left transition-all cursor-pointer active:scale-[0.97] border ${
+                                selected
+                                  ? 'ios-accent-soft border-[var(--ios-accent)]/40 ring-1 ring-[var(--ios-accent)]/25'
+                                  : 'border-black/[0.06] dark:border-white/[0.08] bg-black/[0.025] dark:bg-white/[0.04] hover:bg-black/[0.05] dark:hover:bg-white/[0.08]'
+                              }`}
+                            >
+                              <div className="flex w-full items-center justify-between gap-1">
+                                <span
+                                  className={`text-[13px] font-semibold ${
+                                    selected ? 'ios-accent-text' : 'text-black dark:text-white'
+                                  }`}
+                                >
+                                  {sw.label}
+                                </span>
+                                {selected && <Check className="h-3.5 w-3.5 ios-accent-text shrink-0" />}
+                              </div>
+                              <span className="text-[10.5px] font-medium text-[#8E8E93]">
+                                {sw.tag}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="text-[11.5px] text-[#6D6D72] dark:text-[#AEAEB2]">
+                        {getKeyboardSwitchOption(soundPrefs.mechKeyboardSwitch).desc}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[12px]">
+                          <span className="font-medium text-black dark:text-white">
+                            Volume Ketikan Mekanik
+                          </span>
+                          <span className="font-mono tabular-nums text-[#8E8E93]">
+                            {Math.round(soundPrefs.mechKeyboardVolume * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={5}
+                          max={100}
+                          value={Math.round(soundPrefs.mechKeyboardVolume * 100)}
+                          onChange={(e) =>
+                            updateSoundPref('mechKeyboardVolume', Number(e.target.value) / 100)
+                          }
+                          aria-label="Volume suara keyboard mekanik"
+                          className="w-full ios-range cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={mechTestText}
+                          onChange={(e) => setMechTestText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+                            const kind = classifyKeyKind(e.key);
+                            if (kind !== 'ignore') {
+                              playMechKeySound(
+                                soundPrefs.mechKeyboardSwitch,
+                                kind,
+                                soundPrefs.mechKeyboardVolume,
+                              );
+                            }
+                          }}
+                          placeholder="Coba ketik di sini untuk tes suara switch..."
+                          aria-label="Kolom uji coba suara keyboard mekanik"
+                          className="h-9 flex-1 rounded-[10px] bg-[#767680]/12 dark:bg-[#2C2C2E] px-3 text-[12.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 ios-accent-ring"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            playMechPreviewBurst(
+                              soundPrefs.mechKeyboardSwitch,
+                              soundPrefs.mechKeyboardVolume,
+                            )
+                          }
+                          className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-[10px] ios-accent-soft ios-accent-text px-3 text-[12px] font-semibold cursor-pointer active:scale-95"
+                        >
+                          <Play className="h-3.5 w-3.5 fill-current" />
+                          Tes
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <RowDivider />

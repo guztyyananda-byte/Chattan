@@ -20,12 +20,100 @@ export interface SoundToneOption {
   durationLabel: string;
 }
 
+export type KeyboardSwitchType = 'blue' | 'brown' | 'red' | 'thock';
+
+export type KeyKind = 'alpha' | 'space' | 'enter' | 'backspace' | 'ignore';
+
+export interface KeyboardSwitchOption {
+  key: KeyboardSwitchType;
+  label: string;
+  tag: string;
+  desc: string;
+}
+
 export interface SoundPreferences {
   enabled: boolean;
   playSentPop: boolean;
   browserNotifications: boolean;
   tone: SoundTone;
   volume: number; // 0 to 1
+  mechKeyboardEnabled: boolean;
+  mechKeyboardSwitch: KeyboardSwitchType;
+  mechKeyboardVolume: number; // 0 to 1
+}
+
+export const KEYBOARD_SWITCH_OPTIONS: KeyboardSwitchOption[] = [
+  {
+    key: 'blue',
+    label: 'Blue',
+    tag: 'Clicky',
+    desc: 'Suara klik tajam & renyah khas switch Cherry MX Blue',
+  },
+  {
+    key: 'brown',
+    label: 'Brown',
+    tag: 'Tactile',
+    desc: 'Ketukan taktil seimbang, hangat, dan tidak terlalu bising',
+  },
+  {
+    key: 'red',
+    label: 'Red',
+    tag: 'Linear',
+    desc: 'Halus, ringan, dan lembut untuk mengetik cepat',
+  },
+  {
+    key: 'thock',
+    label: 'Thock',
+    tag: 'Creamy',
+    desc: 'Bass dalam & empuk ala keyboard kustom berpelumas',
+  },
+];
+
+const VALID_SWITCH_SET = new Set<string>(KEYBOARD_SWITCH_OPTIONS.map((s) => s.key));
+
+export function isValidKeyboardSwitch(value: unknown): value is KeyboardSwitchType {
+  return typeof value === 'string' && VALID_SWITCH_SET.has(value);
+}
+
+export function getKeyboardSwitchOption(key: KeyboardSwitchType): KeyboardSwitchOption {
+  return KEYBOARD_SWITCH_OPTIONS.find((s) => s.key === key) ?? KEYBOARD_SWITCH_OPTIONS[0];
+}
+
+const IGNORED_KEYS = new Set([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+  'Escape',
+  'Tab',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'Insert',
+  'ContextMenu',
+  'Dead',
+  'Process',
+]);
+
+/**
+ * Classifies a KeyboardEvent.key into a mechanical acoustic profile.
+ * Returns 'ignore' for modifiers, navigation, and function keys.
+ */
+export function classifyKeyKind(key: string): KeyKind {
+  if (!key || IGNORED_KEYS.has(key) || /^F\d{1,2}$/.test(key)) return 'ignore';
+  if (key === ' ') return 'space';
+  if (key === 'Enter') return 'enter';
+  if (key === 'Backspace' || key === 'Delete') return 'backspace';
+  if (key.length === 1) return 'alpha';
+  return 'ignore';
 }
 
 export const SOUND_CATEGORIES: Array<'Semua' | SoundCategory> = [
@@ -130,11 +218,15 @@ export const DEFAULT_SOUND_PREFS: SoundPreferences = {
   browserNotifications: false,
   tone: 'tritone',
   volume: 0.65,
+  mechKeyboardEnabled: false,
+  mechKeyboardSwitch: 'blue',
+  mechKeyboardVolume: 0.55,
 };
 
 const STORAGE_KEY = 'obrol_sound_prefs_v1';
 
 let sharedAudioCtx: AudioContext | null = null;
+let cachedNoiseBuffer: AudioBuffer | null = null;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -151,6 +243,20 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+function getNoiseBuffer(ctx: AudioContext): AudioBuffer {
+  if (cachedNoiseBuffer && cachedNoiseBuffer.sampleRate === ctx.sampleRate) {
+    return cachedNoiseBuffer;
+  }
+  const length = Math.max(1, Math.floor(ctx.sampleRate * 0.08));
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i += 1) {
+    data[i] = Math.random() * 2 - 1;
+  }
+  cachedNoiseBuffer = buffer;
+  return buffer;
+}
+
 export function loadSoundPreferences(): SoundPreferences {
   if (typeof window === 'undefined') return DEFAULT_SOUND_PREFS;
   try {
@@ -160,6 +266,9 @@ export function loadSoundPreferences(): SoundPreferences {
     const validTone: SoundTone = isValidSoundTone(parsed.tone)
       ? parsed.tone
       : DEFAULT_SOUND_PREFS.tone;
+    const validSwitch: KeyboardSwitchType = isValidKeyboardSwitch(parsed.mechKeyboardSwitch)
+      ? parsed.mechKeyboardSwitch
+      : DEFAULT_SOUND_PREFS.mechKeyboardSwitch;
     return {
       enabled:
         typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_SOUND_PREFS.enabled,
@@ -176,6 +285,17 @@ export function loadSoundPreferences(): SoundPreferences {
         typeof parsed.volume === 'number' && parsed.volume >= 0 && parsed.volume <= 1
           ? parsed.volume
           : DEFAULT_SOUND_PREFS.volume,
+      mechKeyboardEnabled:
+        typeof parsed.mechKeyboardEnabled === 'boolean'
+          ? parsed.mechKeyboardEnabled
+          : DEFAULT_SOUND_PREFS.mechKeyboardEnabled,
+      mechKeyboardSwitch: validSwitch,
+      mechKeyboardVolume:
+        typeof parsed.mechKeyboardVolume === 'number' &&
+        parsed.mechKeyboardVolume >= 0 &&
+        parsed.mechKeyboardVolume <= 1
+          ? parsed.mechKeyboardVolume
+          : DEFAULT_SOUND_PREFS.mechKeyboardVolume,
     };
   } catch {
     return DEFAULT_SOUND_PREFS;
@@ -311,7 +431,151 @@ export function playSentSound(prefs: SoundPreferences): void {
 
 export function playPreviewTone(tone: SoundTone, volume = 0.65): void {
   playIncomingSound(
-    { enabled: true, playSentPop: false, browserNotifications: false, tone, volume },
+    {
+      ...DEFAULT_SOUND_PREFS,
+      enabled: true,
+      playSentPop: false,
+      browserNotifications: false,
+      tone,
+      volume,
+    },
     false,
   );
+}
+
+/**
+ * Synthesizes a realistic, zero-latency mechanical keyboard switch keypress
+ * using layered filtered noise transients and damped housing resonance.
+ */
+export function playMechKeySound(
+  switchType: KeyboardSwitchType,
+  keyKind: KeyKind,
+  volume = 0.55,
+  startOffset = 0,
+): void {
+  if (keyKind === 'ignore' || volume <= 0) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  const now = ctx.currentTime + startOffset;
+  const jitter = 0.93 + Math.random() * 0.14;
+  const kindPitch =
+    keyKind === 'space' ? 0.68 : keyKind === 'enter' ? 0.84 : keyKind === 'backspace' ? 0.78 : 1.0;
+  const kindGain = keyKind === 'space' ? 1.18 : keyKind === 'enter' ? 1.1 : 1.0;
+  const master = Math.min(1, Math.max(0.05, volume)) * 0.34 * kindGain;
+
+  const noise = ctx.createBufferSource();
+  noise.buffer = getNoiseBuffer(ctx);
+
+  const filter = ctx.createBiquadFilter();
+  const noiseGain = ctx.createGain();
+
+  const bodyOsc = ctx.createOscillator();
+  const bodyGain = ctx.createGain();
+
+  if (switchType === 'blue') {
+    // Crisp metallic click jacket + snappy housing bottom-out
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(3400 * kindPitch * jitter, now);
+    filter.Q.setValueAtTime(2.6, now);
+
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.linearRampToValueAtTime(master * 0.92, now + 0.002);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.022);
+
+    bodyOsc.type = 'triangle';
+    bodyOsc.frequency.setValueAtTime(520 * kindPitch * jitter, now);
+    bodyOsc.frequency.exponentialRampToValueAtTime(145 * kindPitch, now + 0.026);
+    bodyGain.gain.setValueAtTime(0.0001, now);
+    bodyGain.gain.linearRampToValueAtTime(master * 0.42, now + 0.002);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.032);
+
+    // Secondary high click snap
+    const snapOsc = ctx.createOscillator();
+    const snapGain = ctx.createGain();
+    snapOsc.type = 'square';
+    snapOsc.frequency.setValueAtTime(2800 * kindPitch * jitter, now + 0.003);
+    snapOsc.frequency.exponentialRampToValueAtTime(1100 * kindPitch, now + 0.011);
+    snapGain.gain.setValueAtTime(0.0001, now + 0.003);
+    snapGain.gain.linearRampToValueAtTime(master * 0.14, now + 0.004);
+    snapGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.013);
+    snapOsc.connect(snapGain);
+    snapGain.connect(ctx.destination);
+    snapOsc.start(now + 0.003);
+    snapOsc.stop(now + 0.018);
+  } else if (switchType === 'brown') {
+    // Warm balanced tactile bump
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1850 * kindPitch * jitter, now);
+    filter.Q.setValueAtTime(1.8, now);
+
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.linearRampToValueAtTime(master * 0.68, now + 0.003);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.028);
+
+    bodyOsc.type = 'sine';
+    bodyOsc.frequency.setValueAtTime(340 * kindPitch * jitter, now);
+    bodyOsc.frequency.exponentialRampToValueAtTime(115 * kindPitch, now + 0.034);
+    bodyGain.gain.setValueAtTime(0.0001, now);
+    bodyGain.gain.linearRampToValueAtTime(master * 0.56, now + 0.003);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+  } else if (switchType === 'red') {
+    // Smooth, muted linear keystroke
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(1450 * kindPitch * jitter, now);
+    filter.Q.setValueAtTime(1.1, now);
+
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.linearRampToValueAtTime(master * 0.42, now + 0.004);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.026);
+
+    bodyOsc.type = 'sine';
+    bodyOsc.frequency.setValueAtTime(240 * kindPitch * jitter, now);
+    bodyOsc.frequency.exponentialRampToValueAtTime(98 * kindPitch, now + 0.032);
+    bodyGain.gain.setValueAtTime(0.0001, now);
+    bodyGain.gain.linearRampToValueAtTime(master * 0.5, now + 0.004);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.036);
+  } else {
+    // Deep, creamy lubed custom "thock"
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(920 * kindPitch * jitter, now);
+    filter.Q.setValueAtTime(1.35, now);
+
+    noiseGain.gain.setValueAtTime(0.0001, now);
+    noiseGain.gain.linearRampToValueAtTime(master * 0.52, now + 0.003);
+    noiseGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.038);
+
+    bodyOsc.type = 'triangle';
+    bodyOsc.frequency.setValueAtTime(215 * kindPitch * jitter, now);
+    bodyOsc.frequency.exponentialRampToValueAtTime(76 * kindPitch, now + 0.052);
+    bodyGain.gain.setValueAtTime(0.0001, now);
+    bodyGain.gain.linearRampToValueAtTime(master * 0.85, now + 0.003);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.058);
+  }
+
+  noise.connect(filter);
+  filter.connect(noiseGain);
+  noiseGain.connect(ctx.destination);
+  noise.start(now);
+  noise.stop(now + 0.065);
+
+  bodyOsc.connect(bodyGain);
+  bodyGain.connect(ctx.destination);
+  bodyOsc.start(now);
+  bodyOsc.stop(now + 0.068);
+}
+
+/**
+ * Plays a short realistic 4-keystroke burst (a, s, d, space) to preview a mechanical switch.
+ */
+export function playMechPreviewBurst(switchType: KeyboardSwitchType, volume = 0.55): void {
+  const sequence: Array<{ kind: KeyKind; delay: number }> = [
+    { kind: 'alpha', delay: 0 },
+    { kind: 'alpha', delay: 0.085 },
+    { kind: 'alpha', delay: 0.165 },
+    { kind: 'space', delay: 0.255 },
+  ];
+  for (const step of sequence) {
+    playMechKeySound(switchType, step.kind, volume, step.delay);
+  }
 }

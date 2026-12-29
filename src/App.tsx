@@ -51,6 +51,24 @@ export default function App() {
       }
 
       if (!fbUser) {
+        try {
+          const igRes = await fetch('/api/auth/instagram/session', { credentials: 'include' });
+          if (igRes.ok) {
+            const igData = (await igRes.json()) as {
+              connected?: boolean;
+              token?: string;
+              user?: UserProfile;
+            };
+            if (igData.connected && igData.token && igData.user) {
+              setPhoneSessionToken(igData.token);
+              setUser(igData.user);
+              setAuthReady(true);
+              return;
+            }
+          }
+        } catch {
+          // Ignore transient network errors when checking optional IG OAuth cookie
+        }
         setUser(null);
         setAuthReady(true);
         return;
@@ -83,6 +101,9 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    fetch('/api/auth/instagram/logout', { method: 'POST', credentials: 'include' }).catch(
+      () => undefined,
+    );
     await logOut();
     setUser(null);
     setAuthError(null);

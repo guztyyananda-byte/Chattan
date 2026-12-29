@@ -70,6 +70,14 @@ html.dark {
 html.dark .ios-accent-bg {
   background-color: var(--ios-accent-dark);
 }
+.ios-bubble-sent {
+  background: var(--ios-bubble-sent-bg, var(--ios-accent));
+  color: var(--ios-bubble-sent-text, #FFFFFF);
+}
+html.dark .ios-bubble-sent {
+  background: var(--ios-bubble-sent-bg, var(--ios-accent-dark));
+  color: var(--ios-bubble-sent-text, #FFFFFF);
+}
 .ios-accent-text {
   color: var(--ios-accent);
 }
@@ -139,15 +147,53 @@ html.dark .ios-grouped-card {
   border-color: rgba(255, 255, 255, 0.08);
 }
 
-/* Long-press message ergonomics */
+/* Long-press & haptic-style tactile message feedback */
 .ios-pressable-msg {
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms ease;
+  transition:
+    transform 280ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 180ms ease,
+    filter 140ms ease;
 }
-.ios-pressable-msg[data-pressing="true"] {
-  transform: scale(0.96);
+.ios-pressable-sent {
+  transform-origin: right center;
+}
+.ios-pressable-received {
+  transform-origin: left center;
+}
+.ios-pressable-msg[data-pressing="true"],
+.ios-pressable-msg:active:not(:has(button:active, a:active, input:active, textarea:active, audio:active, video:active)) {
+  transform: scale(0.955);
+  filter: brightness(0.96);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  transition-duration: 95ms, 95ms, 95ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1), ease, ease;
+}
+html.dark .ios-pressable-msg[data-pressing="true"],
+html.dark .ios-pressable-msg:active:not(:has(button:active, a:active, input:active, textarea:active, audio:active, video:active)) {
+  filter: brightness(1.07);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes bubble-haptic-rebound {
+  0% {
+    transform: scale(0.955);
+  }
+  48% {
+    transform: scale(1.022);
+  }
+  76% {
+    transform: scale(0.994);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-bubble-rebound {
+  animation: bubble-haptic-rebound 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .tabular-nums {
@@ -295,24 +341,40 @@ html.dark .ios-grouped-card {
 }
 
 @keyframes msg-in-left {
-  from {
+  0% {
     opacity: 0;
-    transform: translate(-6px, 8px) scale(0.975);
+    transform: translate3d(-10px, 12px, 0) scale(0.92);
   }
-  to {
+  58% {
     opacity: 1;
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(1.5px, -1.5px, 0) scale(1.016);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(-0.5px, 0.5px, 0) scale(0.996);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes msg-in-right {
-  from {
+  0% {
     opacity: 0;
-    transform: translate(6px, 8px) scale(0.975);
+    transform: translate3d(10px, 14px, 0) scale(0.91);
   }
-  to {
+  56% {
     opacity: 1;
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(-1.5px, -1.5px, 0) scale(1.018);
+  }
+  82% {
+    opacity: 1;
+    transform: translate3d(0.5px, 0.5px, 0) scale(0.996);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -358,6 +420,23 @@ html.dark .ios-grouped-card {
   50% {
     box-shadow: 0 0 0 4px rgba(52, 199, 89, 0);
   }
+}
+
+@keyframes avatar-online-ring {
+  0%, 100% {
+    transform: scale(0.98);
+    opacity: 0.72;
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.32), 0 0 8px 0 rgba(16, 185, 129, 0.22);
+  }
+  55% {
+    transform: scale(1.1);
+    opacity: 0.22;
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0), 0 0 14px 2px rgba(20, 184, 166, 0.16);
+  }
+}
+
+.animate-avatar-online-ring {
+  animation: avatar-online-ring 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 @keyframes receipt-pop {
@@ -410,12 +489,21 @@ html.dark .ios-grouped-card {
 }
 
 .animate-msg-in-left {
-  animation: msg-in-left 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: left bottom;
+  animation: msg-in-left 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-msg-in-right {
-  animation: msg-in-right 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: right bottom;
+  animation: msg-in-right 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
+
+.msg-enter-delay-0 { animation-delay: 0ms; }
+.msg-enter-delay-1 { animation-delay: 28ms; }
+.msg-enter-delay-2 { animation-delay: 56ms; }
+.msg-enter-delay-3 { animation-delay: 84ms; }
+.msg-enter-delay-4 { animation-delay: 112ms; }
+.msg-enter-delay-5 { animation-delay: 140ms; }
 
 .animate-reaction-pop {
   animation: reaction-pop 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -649,6 +737,254 @@ html[data-reduce-motion="on"] *::after {
   transform-origin: bottom;
 }
 
+/* Admin Security Question Lock Screen Animations */
+@keyframes admin-orb-drift {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(18px, -14px, 0) scale(1.08);
+  }
+}
+
+@keyframes admin-orb-drift-alt {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-16px, 16px, 0) scale(1.1);
+  }
+}
+
+@keyframes admin-shield-float {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes admin-ring-pulse {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+
+@keyframes admin-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  16% {
+    transform: translateX(-9px);
+  }
+  33% {
+    transform: translateX(8px);
+  }
+  50% {
+    transform: translateX(-6px);
+  }
+  67% {
+    transform: translateX(5px);
+  }
+  84% {
+    transform: translateX(-2px);
+  }
+}
+
+@keyframes admin-unlock-pop {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.4;
+  }
+  55% {
+    transform: scale(1.14);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes admin-sparkle-burst {
+  0% {
+    transform: rotate(var(--spark-angle, 0deg)) translateY(-10px) scale(0);
+    opacity: 1;
+  }
+  65% {
+    opacity: 1;
+  }
+  100% {
+    transform: rotate(var(--spark-angle, 0deg)) translateY(-48px) scale(1);
+    opacity: 0;
+  }
+}
+
+@keyframes admin-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-admin-orb {
+  animation: admin-orb-drift 9s ease-in-out infinite;
+}
+
+.animate-admin-orb-alt {
+  animation: admin-orb-drift-alt 11s ease-in-out infinite;
+}
+
+.animate-admin-shield-float {
+  animation: admin-shield-float 3.2s ease-in-out infinite;
+}
+
+.animate-admin-ring-pulse {
+  animation: admin-ring-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-admin-shake {
+  animation: admin-shake 420ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+.animate-admin-unlock-pop {
+  animation: admin-unlock-pop 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-admin-sparkle {
+  animation: admin-sparkle-burst 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-admin-card-in {
+  animation: admin-card-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Animated Cinema ("Nonton Film") button & card keyframes */
+@keyframes cinema-shimmer {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+  }
+  55%, 100% {
+    transform: translateX(240%) skewX(-22deg);
+  }
+}
+
+@keyframes cinema-glow-pulse {
+  0%, 100% {
+    box-shadow: 0 8px 26px -8px rgba(244, 63, 94, 0.45), 0 0 0 0 rgba(251, 146, 60, 0.25);
+  }
+  50% {
+    box-shadow: 0 12px 34px -6px rgba(244, 63, 94, 0.65), 0 0 0 4px rgba(251, 146, 60, 0.14);
+  }
+}
+
+@keyframes cinema-reel-float {
+  0%, 100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-2.5px) rotate(-6deg);
+  }
+}
+
+@keyframes cinema-live-dot {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.45;
+  }
+}
+
+.cinema-shimmer-layer {
+  animation: cinema-shimmer 3.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-cinema-glow {
+  animation: cinema-glow-pulse 2.9s ease-in-out infinite;
+}
+
+.animate-cinema-reel {
+  animation: cinema-reel-float 3.2s ease-in-out infinite;
+}
+
+.animate-cinema-dot {
+  animation: cinema-live-dot 1.7s ease-in-out infinite;
+}
+
+/* E2E Encryption, QR Scanner & Face ID Animations */
+@keyframes qr-scan-line {
+  0% {
+    transform: translateY(0%);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translateY(182px);
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(0%);
+    opacity: 0.9;
+  }
+}
+
+@keyframes face-id-pulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(52, 199, 89, 0.35);
+  }
+  50% {
+    transform: scale(1.06);
+    box-shadow: 0 0 0 14px rgba(52, 199, 89, 0);
+  }
+}
+
+@keyframes e2e-shield-glow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 18px 2px rgba(251, 191, 36, 0.28);
+  }
+}
+
+.animate-qr-scan-line {
+  animation: qr-scan-line 2.4s ease-in-out infinite;
+}
+
+.animate-face-id-pulse {
+  animation: face-id-pulse 1.9s ease-in-out infinite;
+}
+
+.animate-e2e-shield {
+  animation: e2e-shield-glow 3s ease-in-out infinite;
+}
+
+@keyframes support-fab-glow {
+  0%, 100% {
+    box-shadow: 0 10px 26px rgba(13, 148, 136, 0.38), 0 0 0 0 rgba(16, 185, 129, 0.45);
+  }
+  50% {
+    box-shadow: 0 14px 32px rgba(2, 132, 199, 0.46), 0 0 0 9px rgba(16, 185, 129, 0);
+  }
+}
+
+.animate-support-fab-glow {
+  animation: support-fab-glow 2.6s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .typing-dot,
   .animate-msg-highlight,
@@ -668,6 +1004,7 @@ html[data-reduce-motion="on"] *::after {
   .animate-hero-rise-delay-2,
   .animate-ambient-zoom,
   .animate-presence-ping,
+  .animate-avatar-online-ring,
   .animate-receipt-pop,
   .animate-ios-radar-pulse,
   .animate-ios-radar-pulse-delay,
@@ -679,10 +1016,76 @@ html[data-reduce-motion="on"] *::after {
   .animate-ios-react-item,
   .animate-ios-react-grid,
   .animate-ios-emoji-burst,
-  .animate-ios-eq-bar {
+  .animate-ios-eq-bar,
+  .animate-admin-orb,
+  .animate-admin-orb-alt,
+  .animate-admin-shield-float,
+  .animate-admin-ring-pulse,
+  .animate-admin-shake,
+  .animate-admin-unlock-pop,
+  .animate-admin-sparkle,
+  .animate-admin-card-in,
+  .cinema-shimmer-layer,
+  .animate-cinema-glow,
+  .animate-cinema-reel,
+  .animate-cinema-dot,
+  .animate-qr-scan-line,
+  .animate-face-id-pulse,
+  .animate-e2e-shield,
+  .animate-support-fab-glow,
+  .animate-bubble-rebound,
+  .animate-badge-pop {
     animation: none !important;
+  }
+  .ios-pressable-msg {
+    transition: none !important;
+  }
+  .ios-pressable-msg[data-pressing="true"],
+  .ios-pressable-msg:active {
+    transform: none !important;
   }
   .typing-dot {
     opacity: 0.7;
   }
 }
+
+html[data-reduce-motion="on"] .animate-msg-in-left,
+html[data-reduce-motion="on"] .animate-msg-in-right,
+html[data-reduce-motion="on"] .animate-bubble-rebound,
+html[data-reduce-motion="on"] .animate-reaction-pop,
+html[data-reduce-motion="on"] .animate-avatar-online-ring,
+html[data-reduce-motion="on"] .animate-badge-pop {
+  animation: none !important;
+}
+html[data-reduce-motion="on"] .ios-pressable-msg {
+  transition: none !important;
+}
+html[data-reduce-motion="on"] .ios-pressable-msg[data-pressing="true"],
+html[data-reduce-motion="on"] .ios-pressable-msg:active {
+  transform: none !important;
+}
+
+@keyframes badge-pop {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.7;
+  }
+  65% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.animate-badge-pop {
+  animation: badge-pop 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ios-momentum-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+

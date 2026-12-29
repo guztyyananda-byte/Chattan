@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Express, RequestHandler } from 'express';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import {
@@ -68,13 +70,66 @@ import {
   verifyPin,
   voteInPoll,
 } from '../db/queriesSocial.ts';
-import { askObrolAssistant, summarizeChatTranscript } from './ai.ts';
+import { asc, eq } from 'drizzle-orm';
+import { db } from '../db/index.ts';
+import { adminSupportMessages, userReports, users } from '../db/schema.ts';
+import { askInlineRoomAi, askObrolAssistant, summarizeChatTranscript } from './ai.ts';
+import {
+  OBROL_AI_BOT_UID,
+  OBROL_AI_DISPLAY_NAME,
+  parseAiMention,
+} from '../utils/aiMention.ts';
+import { validateUserReportInput } from '../utils/privacySecurity.ts';
+import {
+  isValidSupportThreadToken,
+  validateSupportMessageInput,
+} from '../utils/supportChat.ts';
 import {
   MAX_ATTACHMENT_BYTES,
   isImageMime,
   type ChatMessage,
 } from '../utils/chatLogic.ts';
+import {
+  MAX_STATUS_AUDIO_BYTES,
+  MAX_STATUS_PHOTO_BYTES,
+  MAX_STATUS_VIDEO_BYTES,
+  MIME_TO_EXT,
+  STATUS_FILE_PREFIX,
+  getStatusMaxBytes,
+  isAllowedStatusAudioMime,
+  isAllowedStatusImageMime,
+  isAllowedStatusVideoMime,
+  normalizeMimeBase,
+  parseByteRange,
+  sanitizeStoredMediaFilename,
+} from '../utils/statusMedia.ts';
 import type { UserRow } from '../db/schema.ts';
+import { buildFullBackupRooms, registerChatDataRoutes } from './chatDataRoutes.ts';
+
+const STATUS_MEDIA_DIR = path.resolve(process.cwd(), '.obrol-media');
+
+function ensureStatusMediaDir() {
+  if (!fs.existsSync(STATUS_MEDIA_DIR)) {
+    fs.mkdirSync(STATUS_MEDIA_DIR, { recursive: true });
+  }
+}
+
+function resolveSafeStatusFilePath(mediaData: string | null | undefined): string | null {
+  const safeName = sanitizeStoredMediaFilename(mediaData);
+  if (!safeName) return null;
+  const resolved = path.resolve(STATUS_MEDIA_DIR, safeName);
+  if (!resolved.startsWith(STATUS_MEDIA_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function safeDecodeHeader(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    return decodeURIComponent(value).trim().slice(0, maxLen);
+  } catch {
+    return value.trim().slice(0, maxLen);
+  }
+}
 
 export interface SocialRouteDeps {
   jsonUpload: RequestHandler;
@@ -598,7 +653,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
         cleanBase64 = b64;
       } else if (!body) {
-        res.status(400).json({ error: type === 'music' ? 'Pilih atau tempel link lagu Spotify.' : 'Tulis teks status terlebih dahulu.' });
+        res.status(400).json({ error: type === 'music' ? 'Masukkan URL musik yang valid.' : 'Tulis teks status terlebih dahulu.' });
         return;
       }
 
@@ -618,18 +673,210 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
+  app.post('/api/status/upload', requireAuth, async (req: AuthRequest, res) => {
+    let tempFilePath: string | null = null;
+    try {
+      const user = await ensurePrincipalUser(req);
+      const rawType = safeDecodeHeader(req.headers['x-status-type'], 20);
+      const type: 'image' | 'video' | 'voice' =
+        rawType === 'video' ? 'video' : rawType === 'voice' ? 'voice' : 'image';
+      const rawAudience = safeDecodeHeader(req.headers['x-status-audience'], 20);
+      const audience =
+        rawAudience === 'contacts' || rawAudience === 'selected' || rawAudience === 'only_me'
+          ? rawAudience
+          : 'all';
+      const rawBg = safeDecodeHeader(req.headers['x-status-bg'], 16);
+      const bgColor = /^#[0-9a-fA-F]{3,8}$/.test(rawBg) ? rawBg : '#0f766e';
+      const body = safeDecodeHeader(req.headers['x-status-body'], 4000);
+      const mediaMimeRaw =
+        safeDecodeHeader(req.headers['x-media-mime'], 80) ||
+        (typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : '');
+      const mimeBase = normalizeMimeBase(mediaMimeRaw);
+
+      if (type === 'image' && !isAllowedStatusImageMime(mimeBase)) {
+        res.status(400).json({
+          error: 'Format foto tidak didukung. Gunakan JPG, PNG, WebP, GIF, atau AVIF.',
+        });
+        return;
+      }
+      if (type === 'video' && !isAllowedStatusVideoMime(mimeBase)) {
+        res.status(400).json({
+          error: 'Format video tidak didukung. Gunakan MP4, WebM, MOV, atau M4V.',
+        });
+        return;
+      }
+      if (type === 'voice' && !isAllowedStatusAudioMime(mimeBase)) {
+        res.status(400).json({ error: 'Format audio tidak didukung.' });
+        return;
+      }
+
+      const maxBytes = getStatusMaxBytes(type);
+      const declaredLength = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        res.status(413).json({
+          error:
+            type === 'video'
+              ? `Ukuran video maksimal ${Math.round(MAX_STATUS_VIDEO_BYTES / (1024 * 1024 * 1024))} GB.`
+              : type === 'voice'
+                ? `Ukuran audio maksimal ${Math.round(MAX_STATUS_AUDIO_BYTES / (1024 * 1024))} MB.`
+                : `Ukuran foto maksimal ${Math.round(MAX_STATUS_PHOTO_BYTES / (1024 * 1024))} MB.`,
+        });
+        return;
+      }
+
+      // Prevent premature Node HTTP timeout on large multi-GB streaming video uploads
+      req.setTimeout(0);
+      res.setTimeout(0);
+
+      const ext = MIME_TO_EXT[mimeBase] || (type === 'video' ? 'mp4' : type === 'voice' ? 'webm' : 'jpg');
+      ensureStatusMediaDir();
+      const storedFilename = `${crypto.randomUUID()}.${ext}`;
+      tempFilePath = path.join(STATUS_MEDIA_DIR, storedFilename);
+
+      const writeStream = fs.createWriteStream(tempFilePath);
+      let bytesWritten = 0;
+      let tooLarge = false;
+
+      await new Promise<void>((resolve, reject) => {
+        req.on('data', (chunk: Buffer) => {
+          bytesWritten += chunk.length;
+          if (bytesWritten > maxBytes) {
+            tooLarge = true;
+            req.unpipe(writeStream);
+            writeStream.destroy();
+            req.destroy();
+            resolve();
+            return;
+          }
+          if (!writeStream.write(chunk)) {
+            req.pause();
+            writeStream.once('drain', () => req.resume());
+          }
+        });
+        req.on('end', () => {
+          if (!tooLarge) {
+            writeStream.end(() => resolve());
+          }
+        });
+        req.on('error', (err) => {
+          writeStream.destroy();
+          reject(err);
+        });
+        req.on('aborted', () => {
+          writeStream.destroy();
+          reject(new Error('Upload dibatalkan.'));
+        });
+        writeStream.on('error', (err) => {
+          reject(err);
+        });
+      });
+
+      if (tooLarge) {
+        if (tempFilePath && fs.existsSync(tempFilePath)) {
+          fs.unlinkSync(tempFilePath);
+        }
+        if (!res.headersSent) {
+          res.status(413).json({
+            error:
+              type === 'video'
+                ? 'Ukuran video melebihi batas 9 GB.'
+                : type === 'voice'
+                  ? 'Ukuran audio melebihi batas 5 MB.'
+                  : 'Ukuran foto melebihi batas 25 MB.',
+          });
+        }
+        return;
+      }
+
+      if (bytesWritten === 0) {
+        if (tempFilePath && fs.existsSync(tempFilePath)) {
+          fs.unlinkSync(tempFilePath);
+        }
+        res.status(400).json({ error: 'File media kosong.' });
+        return;
+      }
+
+      const row = await createStatusUpdate({
+        userId: user.id,
+        type,
+        body,
+        bgColor,
+        mediaData: `${STATUS_FILE_PREFIX}${storedFilename}`,
+        mediaMime: mimeBase,
+        audience,
+      });
+      tempFilePath = null; // Owned by DB record now
+      broadcastGlobal({ type: 'status:new', statusId: row.id, userId: user.id });
+      res.status(201).json({ id: row.id, bytes: bytesWritten });
+    } catch {
+      if (tempFilePath && fs.existsSync(tempFilePath)) {
+        try {
+          fs.unlinkSync(tempFilePath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Gagal mengunggah media status.' });
+      }
+    }
+  });
+
   app.get('/api/status/:statusId/media', requireAuth, async (req: AuthRequest, res) => {
     try {
       await ensurePrincipalUser(req);
       const statusId = Number(req.params['statusId']);
+      if (!Number.isInteger(statusId) || statusId <= 0) {
+        res.status(400).end();
+        return;
+      }
       const row = await getStatusMedia(statusId);
       if (!row || !row.mediaData || !row.mediaMime) {
         res.status(404).end();
         return;
       }
+
+      const safeFilePath = resolveSafeStatusFilePath(row.mediaData);
+      if (safeFilePath) {
+        if (!fs.existsSync(safeFilePath)) {
+          res.status(404).end();
+          return;
+        }
+        const stat = fs.statSync(safeFilePath);
+        const totalSize = stat.size;
+        res.setHeader('Content-Type', row.mediaMime);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+
+        const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+        if (rangeHeader) {
+          const parsed = parseByteRange(rangeHeader, totalSize);
+          if (!parsed) {
+            res.setHeader('Content-Range', `bytes */${totalSize}`);
+            res.status(416).end();
+            return;
+          }
+          const chunkSize = parsed.end - parsed.start + 1;
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${parsed.start}-${parsed.end}/${totalSize}`);
+          res.setHeader('Content-Length', String(chunkSize));
+          fs.createReadStream(safeFilePath, { start: parsed.start, end: parsed.end }).pipe(res);
+          return;
+        }
+
+        res.setHeader('Content-Length', String(totalSize));
+        fs.createReadStream(safeFilePath).pipe(res);
+        return;
+      }
+
+      // Backwards compatible legacy base64 rows
+      const buf = Buffer.from(row.mediaData, 'base64');
       res.setHeader('Content-Type', row.mediaMime);
       res.setHeader('Cache-Control', 'private, max-age=1800');
-      res.send(Buffer.from(row.mediaData, 'base64'));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Length', String(buf.length));
+      res.send(buf);
     } catch {
       res.status(500).end();
     }
@@ -663,10 +910,20 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.delete('/api/status/:statusId', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await ensurePrincipalUser(req);
-      const ok = await deleteStatusUpdate(Number(req.params['statusId']), user.id);
+      const statusId = Number(req.params['statusId']);
+      const existing = await getStatusMedia(statusId);
+      const ok = await deleteStatusUpdate(statusId, user.id);
       if (!ok) {
         res.status(404).json({ error: 'Status tidak ditemukan.' });
         return;
+      }
+      const safeFilePath = resolveSafeStatusFilePath(existing?.mediaData);
+      if (safeFilePath && fs.existsSync(safeFilePath)) {
+        try {
+          fs.unlinkSync(safeFilePath);
+        } catch {
+          // ignore cleanup failure
+        }
       }
       res.json({ ok: true });
     } catch {
@@ -1078,6 +1335,64 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     res.json({ blockedUsers: blocked });
   });
 
+  // ---------- User Reports (Forwarded to Admin Panel) ----------
+  app.post('/api/reports', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await ensurePrincipalUser(req);
+      const check = validateUserReportInput({
+        targetUserId: req.body?.targetUserId,
+        reason: req.body?.reason,
+        note: req.body?.note,
+      });
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+      if (check.targetUserId === user.id) {
+        res.status(400).json({ error: 'Anda tidak dapat melaporkan akun Anda sendiri.' });
+        return;
+      }
+      const targetUser = await getUserById(check.targetUserId);
+      if (!targetUser) {
+        res.status(404).json({ error: 'Akun pengguna yang dilaporkan tidak ditemukan.' });
+        return;
+      }
+      const rawRoomId = Number(req.body?.roomId);
+      const roomId = Number.isInteger(rawRoomId) && rawRoomId > 0 ? rawRoomId : null;
+
+      const [created] = await db
+        .insert(userReports)
+        .values({
+          reporterId: user.id,
+          targetUserId: targetUser.id,
+          roomId,
+          reason: check.reason,
+          note: check.note,
+          status: 'pending',
+        })
+        .returning();
+
+      broadcastGlobal({
+        type: 'admin:report_created',
+        reportId: created.id,
+        targetUserId: targetUser.id,
+      });
+
+      res.json({
+        ok: true,
+        report: {
+          id: created.id,
+          reason: created.reason,
+          status: created.status,
+          createdAt: created.createdAt.toISOString(),
+        },
+      });
+    } catch (error) {
+      console.error('POST /api/reports error:', error);
+      res.status(500).json({ error: 'Gagal mengirim laporan ke admin.' });
+    }
+  });
+
   app.delete('/api/sessions/:sessionId', requireAuth, async (req: AuthRequest, res) => {
     const user = await ensurePrincipalUser(req);
     await revokeUserSession(user.id, String(req.params['sessionId']));
@@ -1088,13 +1403,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.get('/api/backup/export', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await ensurePrincipalUser(req);
-      const [roomsList, settings, starred, callLogs] = await Promise.all([
-        listRoomsForUser(user.id),
+      const [backupData, settings, starred, callLogs] = await Promise.all([
+        buildFullBackupRooms(user.id),
         getOrCreatePrivacySettings(user.id),
         getStarredMessagesForUser(user.id),
         listUserCalls(user.id),
       ]);
       const payload = {
+        version: 2,
         exportedAt: new Date().toISOString(),
         app: 'Obrol',
         profile: {
@@ -1103,8 +1419,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           about: user.about,
           authProvider: user.authProvider,
         },
+        summary: {
+          roomCount: backupData.rooms.length,
+          totalMessages: backupData.totalMessages,
+          totalMedia: backupData.totalMedia,
+        },
         settings,
-        rooms: roomsList.map((r) => ({ id: r.id, name: r.name, isDirect: r.isDirect, isSelfChat: r.isSelfChat })),
+        rooms: backupData.rooms,
         starredMessages: starred,
         calls: callLogs,
       };
@@ -1226,6 +1547,220 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       });
     }
   });
+
+  // ---------- Inline @ai Smart Assistant Inside Chat Rooms ----------
+  const aiMentionRateMap = new Map<number, number[]>();
+
+  async function getOrCreateObrolAiBot(): Promise<UserRow> {
+    const [existing] = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, OBROL_AI_BOT_UID))
+      .limit(1);
+    if (existing) return existing;
+
+    await db
+      .insert(users)
+      .values({
+        uid: OBROL_AI_BOT_UID,
+        displayName: OBROL_AI_DISPLAY_NAME,
+        username: 'ai',
+        about: 'Asisten AI pintar bawaan Obrol. Sebut @ai di ruang obrolan untuk jawaban instan.',
+        authProvider: 'google',
+        role: 'bot',
+        isVerified: true,
+      })
+      .onConflictDoNothing({ target: users.uid });
+
+    const [created] = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, OBROL_AI_BOT_UID))
+      .limit(1);
+    if (!created) {
+      throw new Error('Gagal menyiapkan akun Obrol AI.');
+    }
+    return created;
+  }
+
+  app.post('/api/rooms/:roomId/ai-ask', requireAuth, async (req: AuthRequest, res) => {
+    const user = await ensurePrincipalUser(req);
+    const roomId = Number(req.params['roomId']);
+    const access = await assertRoomAccess(roomId, user.id);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error });
+      return;
+    }
+
+    // Simple sliding-window rate limit: max 12 @ai calls per minute per user
+    const nowMs = Date.now();
+    const recentHits = (aiMentionRateMap.get(user.id) ?? []).filter((t) => nowMs - t < 60_000);
+    if (recentHits.length >= 12) {
+      res.status(429).json({
+        error: 'Terlalu banyak panggilan @ai. Tunggu sebentar lalu coba lagi.',
+      });
+      return;
+    }
+    recentHits.push(nowMs);
+    aiMentionRateMap.set(user.id, recentHits);
+
+    const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const parsed = parseAiMention(rawPrompt);
+    const cleanPrompt = (parsed.hasMention ? parsed.prompt : rawPrompt).slice(0, 1500);
+    const rawReplyToId = req.body?.replyToMessageId;
+    const replyToId =
+      typeof rawReplyToId === 'number' && Number.isInteger(rawReplyToId) && rawReplyToId > 0
+        ? rawReplyToId
+        : null;
+
+    let bot: UserRow | null = null;
+    try {
+      bot = await getOrCreateObrolAiBot();
+      broadcastToRoom(roomId, {
+        type: 'typing',
+        roomId,
+        userId: bot.id,
+        displayName: OBROL_AI_DISPLAY_NAME,
+        isTyping: true,
+      });
+
+      const recentMsgs = await getRoomMessages(roomId, 12, user.id);
+      const context = recentMsgs
+        .filter((m) => m.body && !m.isViewOnce)
+        .slice(-8)
+        .map((m) => ({
+          senderName: m.sender.displayName,
+          body: m.body,
+        }));
+
+      const replyText = await askInlineRoomAi({
+        roomName: access.room.name,
+        senderName: user.displayName,
+        prompt: cleanPrompt,
+        recentMessages: context,
+      });
+
+      const saved = await insertMessage({
+        roomId,
+        userId: bot.id,
+        body: replyText,
+        messageType: 'ai',
+        replyToId,
+      });
+
+      broadcastToRoom(roomId, { type: 'message:new', roomId, message: saved });
+      await emitRoomPreview(access.room, saved);
+
+      res.json({ ok: true, message: saved });
+    } catch (error) {
+      console.error('POST /api/rooms/:roomId/ai-ask error:', error);
+      const msg =
+        error instanceof Error ? error.message : 'Obrol AI sedang tidak dapat merespons.';
+      res.status(msg.includes('belum dikonfigurasi') ? 503 : 502).json({ error: msg });
+    } finally {
+      if (bot) {
+        broadcastToRoom(roomId, {
+          type: 'typing',
+          roomId,
+          userId: bot.id,
+          displayName: OBROL_AI_DISPLAY_NAME,
+          isTyping: false,
+        });
+      }
+    }
+  });
+
+  // ---------- Public First-Page Chat Admin & Report Support ----------
+  const supportRateMap = new Map<string, number[]>();
+
+  app.get('/api/support/thread', async (req, res) => {
+    try {
+      const token = typeof req.query['token'] === 'string' ? req.query['token'].trim() : '';
+      if (!isValidSupportThreadToken(token)) {
+        res.status(400).json({ error: 'Token sesi chat tidak valid.' });
+        return;
+      }
+      const rows = await db
+        .select({
+          id: adminSupportMessages.id,
+          senderRole: adminSupportMessages.senderRole,
+          senderName: adminSupportMessages.senderName,
+          category: adminSupportMessages.category,
+          body: adminSupportMessages.body,
+          status: adminSupportMessages.status,
+          createdAt: adminSupportMessages.createdAt,
+        })
+        .from(adminSupportMessages)
+        .where(eq(adminSupportMessages.threadToken, token))
+        .orderBy(asc(adminSupportMessages.createdAt))
+        .limit(100);
+      res.json({ messages: rows });
+    } catch (err) {
+      console.error('GET /api/support/thread error:', err);
+      res.status(500).json({ error: 'Gagal memuat percakapan admin.' });
+    }
+  });
+
+  app.post('/api/support/send', async (req, res) => {
+    try {
+      const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+      const nowMs = Date.now();
+      const recent = (supportRateMap.get(ip) ?? []).filter((t) => nowMs - t < 60_000);
+      if (recent.length >= 15) {
+        res.status(429).json({
+          error: 'Terlalu banyak pesan ke admin. Tunggu sebentar lalu coba lagi.',
+        });
+        return;
+      }
+      recent.push(nowMs);
+      supportRateMap.set(ip, recent);
+
+      const parsed = validateSupportMessageInput({
+        threadToken: req.body?.threadToken,
+        senderName: req.body?.senderName,
+        contactInfo: req.body?.contactInfo,
+        category: req.body?.category,
+        body: req.body?.body,
+      });
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error });
+        return;
+      }
+
+      const [saved] = await db
+        .insert(adminSupportMessages)
+        .values({
+          threadToken: parsed.data.threadToken,
+          senderRole: 'user',
+          senderName: parsed.data.senderName,
+          contactInfo: parsed.data.contactInfo,
+          category: parsed.data.category,
+          body: parsed.data.body,
+          status: 'open',
+        })
+        .returning({
+          id: adminSupportMessages.id,
+          senderRole: adminSupportMessages.senderRole,
+          senderName: adminSupportMessages.senderName,
+          category: adminSupportMessages.category,
+          body: adminSupportMessages.body,
+          status: adminSupportMessages.status,
+          createdAt: adminSupportMessages.createdAt,
+        });
+
+      broadcastGlobal({
+        type: 'admin:support_message',
+        category: parsed.data.category,
+      });
+
+      res.status(201).json({ ok: true, message: saved });
+    } catch (err) {
+      console.error('POST /api/support/send error:', err);
+      res.status(500).json({ error: 'Gagal mengirim pesan ke admin.' });
+    }
+  });
+
+  registerChatDataRoutes(app, { jsonUpload, ensurePrincipalUser });
 
   // Expose helper usage verification
   void getRoomMemberIds;

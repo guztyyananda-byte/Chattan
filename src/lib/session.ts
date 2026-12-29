@@ -11,10 +11,11 @@ function getSessionSecret(): string {
 export interface VerifiedPrincipal {
   uid: string;
   email: string | null;
+  emailVerified?: boolean;
   phoneNumber: string | null;
   displayName: string;
   avatarUrl: string | null;
-  authProvider: 'google' | 'phone';
+  authProvider: 'google' | 'phone' | 'instagram';
 }
 
 interface PhoneSessionPayload {
@@ -103,23 +104,25 @@ function verifyPhoneSessionToken(token: string): VerifiedPrincipal | null {
   }
 }
 
+export type AdminSessionSource = 'sso' | 'pin';
+
 export interface AdminSessionPrincipal {
   typ: 'admin';
   username: string;
-  source: 'env' | 'db';
+  source: AdminSessionSource;
 }
 
 interface AdminSessionPayload {
   typ: 'admin';
   username: string;
-  source: 'env' | 'db';
+  source: AdminSessionSource;
   iat: number;
   exp: number;
 }
 
 export function issueAdminSessionToken(params: {
   username: string;
-  source: 'env' | 'db';
+  source: AdminSessionSource;
 }): string {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
@@ -157,7 +160,7 @@ export function verifyAdminSessionToken(token: string): AdminSessionPrincipal | 
     if (
       payload.typ !== 'admin' ||
       typeof payload.username !== 'string' ||
-      (payload.source !== 'env' && payload.source !== 'db') ||
+      (payload.source !== 'sso' && payload.source !== 'pin') ||
       typeof payload.exp !== 'number'
     ) {
       return null;
@@ -175,6 +178,84 @@ export function verifyAdminSessionToken(token: string): AdminSessionPrincipal | 
   }
 }
 
+interface InstagramSessionPayload {
+  typ: 'instagram';
+  uid: string;
+  username: string | null;
+  displayName: string;
+  avatarUrl: string | null;
+  iat: number;
+  exp: number;
+}
+
+export function issueInstagramSessionToken(params: {
+  uid: string;
+  username: string | null;
+  displayName: string;
+  avatarUrl: string | null;
+}): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload: InstagramSessionPayload = {
+    typ: 'instagram',
+    uid: params.uid,
+    username: params.username,
+    displayName: params.displayName,
+    avatarUrl: params.avatarUrl,
+    iat: nowSec,
+    exp: nowSec + 60 * 60 * 24 * 7, // 7 days
+  };
+  const body = base64UrlEncode(JSON.stringify(payload));
+  const data = `${header}.${body}`;
+  const sig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(data)
+    .digest();
+  return `${data}.${base64UrlEncode(sig)}`;
+}
+
+function verifyInstagramSessionToken(token: string): VerifiedPrincipal | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, body, sig] = parts;
+  const data = `${header}.${body}`;
+  const expectedSig = base64UrlEncode(
+    crypto.createHmac('sha256', getSessionSecret()).update(data).digest(),
+  );
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
+
+  try {
+    const payload = JSON.parse(base64UrlDecode(body)) as Partial<InstagramSessionPayload>;
+    if (
+      payload.typ !== 'instagram' ||
+      typeof payload.uid !== 'string' ||
+      typeof payload.exp !== 'number'
+    ) {
+      return null;
+    }
+    if (payload.exp < Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    const safeAvatar =
+      typeof payload.avatarUrl === 'string' && payload.avatarUrl.startsWith('https://')
+        ? payload.avatarUrl
+        : null;
+    return {
+      uid: payload.uid,
+      email: null,
+      phoneNumber: null,
+      displayName: payload.displayName?.trim() || payload.username || 'Pengguna Instagram',
+      avatarUrl: safeAvatar,
+      authProvider: 'instagram',
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyAuthToken(token: string): Promise<VerifiedPrincipal | null> {
   if (!token) return null;
 
@@ -182,6 +263,12 @@ export async function verifyAuthToken(token: string): Promise<VerifiedPrincipal 
   const phonePrincipal = verifyPhoneSessionToken(token);
   if (phonePrincipal) {
     return phonePrincipal;
+  }
+
+  // Check HMAC Instagram OAuth session token
+  const instagramPrincipal = verifyInstagramSessionToken(token);
+  if (instagramPrincipal) {
+    return instagramPrincipal;
   }
 
   // Otherwise verify Firebase ID token (Google Sign-In or Firebase Phone Auth)
@@ -197,6 +284,7 @@ export async function verifyAuthToken(token: string): Promise<VerifiedPrincipal 
     return {
       uid: decoded.uid,
       email: decoded.email ?? null,
+      emailVerified: Boolean(decoded.email_verified),
       phoneNumber: decoded.phone_number ?? null,
       displayName: fallbackName,
       avatarUrl: decoded.picture ?? null,

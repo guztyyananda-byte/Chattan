@@ -523,7 +523,241 @@ export const adminCredentials = pgTable('admin_credentials', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+// User reports forwarded directly to Admin Panel
+export const userReports = pgTable('user_reports', {
+  id: serial('id').primaryKey(),
+  reporterId: integer('reporter_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  targetUserId: integer('target_user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  roomId: integer('room_id').references(() => rooms.id, { onDelete: 'set null' }),
+  reason: text('reason').notNull(),
+  note: text('note').notNull().default(''),
+  status: text('status').notNull().default('pending'),
+  adminNote: text('admin_note').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  resolvedAt: timestamp('resolved_at'),
+});
+
+// Visitor-to-Admin direct chat & reports submitted from the first/login page
+export const adminSupportMessages = pgTable('admin_support_messages', {
+  id: serial('id').primaryKey(),
+  threadToken: text('thread_token').notNull(),
+  senderRole: text('sender_role').notNull().default('user'),
+  senderName: text('sender_name').notNull().default('Pengunjung'),
+  contactInfo: text('contact_info').notNull().default(''),
+  category: text('category').notNull().default('chat'),
+  body: text('body').notNull(),
+  status: text('status').notNull().default('open'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// Live Streaming Platform Tables
+export const liveCategories = pgTable('live_categories', {
+  id: serial('id').primaryKey(),
+  slug: text('slug').notNull().unique(),
+  name: text('name').notNull(),
+  icon: text('icon').notNull().default('radio'),
+  sortOrder: integer('sort_order').notNull().default(0),
+  isActive: boolean('is_active').notNull().default(true),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const liveStreams = pgTable('live_streams', {
+  id: serial('id').primaryKey(),
+  hostId: integer('host_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  categoryId: integer('category_id').references(() => liveCategories.id, {
+    onDelete: 'set null',
+  }),
+  title: text('title').notNull(),
+  description: text('description').notNull().default(''),
+  visibility: text('visibility').notNull().default('public'),
+  status: text('status').notNull().default('scheduled'),
+  ingestProvider: text('ingest_provider').notNull().default('none'),
+  playbackUrl: text('playback_url'),
+  streamKeyHash: text('stream_key_hash').notNull(),
+  streamKeyPrefix: text('stream_key_prefix').notNull(),
+  isRecording: boolean('is_recording').notNull().default(false),
+  slowModeSec: integer('slow_mode_sec').notNull().default(0),
+  followersOnlyChat: boolean('followers_only_chat').notNull().default(false),
+  peakViewers: integer('peak_viewers').notNull().default(0),
+  totalLikes: integer('total_likes').notNull().default(0),
+  totalGiftCoins: integer('total_gift_coins').notNull().default(0),
+  scheduledAt: timestamp('scheduled_at'),
+  startedAt: timestamp('started_at'),
+  endedAt: timestamp('ended_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const liveChatMessages = pgTable('live_chat_messages', {
+  id: serial('id').primaryKey(),
+  streamId: integer('stream_id')
+    .references(() => liveStreams.id, { onDelete: 'cascade' })
+    .notNull(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  body: text('body').notNull(),
+  msgType: text('msg_type').notNull().default('chat'),
+  giftCode: text('gift_code'),
+  giftCoins: integer('gift_coins'),
+  isPinned: boolean('is_pinned').notNull().default(false),
+  isDeleted: boolean('is_deleted').notNull().default(false),
+  deletedById: integer('deleted_by_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const liveGifts = pgTable('live_gifts', {
+  id: serial('id').primaryKey(),
+  code: text('code').notNull().unique(),
+  name: text('name').notNull(),
+  emoji: text('emoji').notNull(),
+  coinPrice: integer('coin_price').notNull(),
+  animationTier: text('animation_tier').notNull().default('basic'),
+  isActive: boolean('is_active').notNull().default(true),
+  sortOrder: integer('sort_order').notNull().default(0),
+});
+
+export const liveWallets = pgTable('live_wallets', {
+  userId: integer('user_id')
+    .primaryKey()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  coinBalance: integer('coin_balance').notNull().default(0),
+  creatorDiamonds: integer('creator_diamonds').notNull().default(0),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const liveWalletTransactions = pgTable('live_wallet_transactions', {
+  id: serial('id').primaryKey(),
+  txId: text('tx_id').notNull().unique(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  counterpartyId: integer('counterparty_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  streamId: integer('stream_id').references(() => liveStreams.id, {
+    onDelete: 'set null',
+  }),
+  txType: text('tx_type').notNull(),
+  coinDelta: integer('coin_delta').notNull().default(0),
+  diamondDelta: integer('diamond_delta').notNull().default(0),
+  status: text('status').notNull().default('completed'),
+  note: text('note').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const liveFollowers = pgTable(
+  'live_followers',
+  {
+    id: serial('id').primaryKey(),
+    followerId: integer('follower_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    creatorId: integer('creator_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('live_followers_pair_idx').on(table.followerId, table.creatorId),
+  ],
+);
+
+export const liveBattles = pgTable('live_battles', {
+  id: serial('id').primaryKey(),
+  streamId: integer('stream_id')
+    .references(() => liveStreams.id, { onDelete: 'cascade' })
+    .notNull(),
+  challengerStreamId: integer('challenger_stream_id').references(() => liveStreams.id, {
+    onDelete: 'set null',
+  }),
+  hostId: integer('host_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  challengerId: integer('challenger_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  status: text('status').notNull().default('active'),
+  hostScore: integer('host_score').notNull().default(0),
+  challengerScore: integer('challenger_score').notNull().default(0),
+  durationSec: integer('duration_sec').notNull().default(180),
+  winnerId: integer('winner_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  startedAt: timestamp('started_at').defaultNow().notNull(),
+  endedAt: timestamp('ended_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const liveModerators = pgTable(
+  'live_moderators',
+  {
+    id: serial('id').primaryKey(),
+    streamId: integer('stream_id')
+      .references(() => liveStreams.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    assignedById: integer('assigned_by_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('live_moderators_stream_user_idx').on(table.streamId, table.userId),
+  ],
+);
+
+export const liveModerationActions = pgTable('live_moderation_actions', {
+  id: serial('id').primaryKey(),
+  streamId: integer('stream_id')
+    .references(() => liveStreams.id, { onDelete: 'cascade' })
+    .notNull(),
+  moderatorId: integer('moderator_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  targetUserId: integer('target_user_id').references(() => users.id, {
+    onDelete: 'set null',
+  }),
+  action: text('action').notNull(),
+  reason: text('reason').notNull().default(''),
+  expiresAt: timestamp('expires_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const liveReports = pgTable('live_reports', {
+  id: serial('id').primaryKey(),
+  streamId: integer('stream_id')
+    .references(() => liveStreams.id, { onDelete: 'cascade' })
+    .notNull(),
+  reporterId: integer('reporter_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  reason: text('reason').notNull(),
+  note: text('note').notNull().default(''),
+  status: text('status').notNull().default('pending'),
+  adminNote: text('admin_note').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  resolvedAt: timestamp('resolved_at'),
+});
+
 export type UserRow = typeof users.$inferSelect;
 export type RoomRow = typeof rooms.$inferSelect;
 export type MessageRow = typeof messages.$inferSelect;
 export type AdminCredentialRow = typeof adminCredentials.$inferSelect;
+export type UserReportRow = typeof userReports.$inferSelect;
+export type AdminSupportMessageRow = typeof adminSupportMessages.$inferSelect;
+export type LiveStreamRow = typeof liveStreams.$inferSelect;
+export type LiveGiftRow = typeof liveGifts.$inferSelect;
+export type LiveWalletRow = typeof liveWallets.$inferSelect;
+export type LiveBattleRow = typeof liveBattles.$inferSelect;
+export type LiveReportRow = typeof liveReports.$inferSelect;

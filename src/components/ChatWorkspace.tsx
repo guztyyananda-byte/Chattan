@@ -11,6 +11,7 @@ import {
   EyeOff,
   Forward,
   Hash,
+  Headphones,
   Info,
   Loader2,
   Lock,
@@ -20,12 +21,15 @@ import {
   MessageSquareText,
   Moon,
   MoreHorizontal,
+  Palette,
   Pencil,
   Phone,
   Pin,
+  Radio,
   Reply,
   Search,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   SmilePlus,
   Sparkles,
@@ -66,6 +70,7 @@ import {
   type ReactionSummary,
   type TypingUser,
 } from '../utils/chatLogic';
+import { BASE_DOCUMENT_TITLE, formatDocumentTitle } from '../utils/chatUxHelpers';
 import { showBrowserNotification } from '../utils/notifications';
 import {
   loadSoundPreferences,
@@ -82,6 +87,7 @@ import {
 } from '../utils/audioDevices';
 import {
   applyIosPreferencesToDom,
+  getAccentPreset,
   getIosBubbleShapeClass,
   getIosFontClass,
   getIosWallpaperClasses,
@@ -90,11 +96,13 @@ import {
   triggerHaptic,
   type IosClientPreferences,
 } from '../utils/iosPreferences';
+import { BUBBLE_REBOUND_MS, buildBubbleEntryDelayMap } from '../utils/bubbleMotion';
 import { resolveEffectiveTheme, type ThemeMode } from '../utils/theme';
 import { AiAssistantModal } from './AiAssistantModal';
 import { AttachmentView } from './AttachmentView';
 import { AudioSettingsDrawer } from './AudioSettingsDrawer';
 import { Avatar } from './Avatar';
+import { BubbleColorCustomizer } from './BubbleColorCustomizer';
 import { CallOverlay, type ActiveCallSession } from './CallOverlay';
 import { CallsView } from './CallsView';
 import {
@@ -119,8 +127,18 @@ import {
   EventCard,
   PollCard,
 } from './PollAndEventCards';
+import { LiveStreamView } from './LiveStreamView';
 import { LocationView } from './LocationView';
+import { NontonFilmButton } from './NontonFilmButton';
 import { QuickReactionBar } from './QuickReactionBar';
+import {
+  OBROL_AI_BOT_UID,
+  OBROL_AI_DISPLAY_NAME,
+  isAiBotMessage,
+  parseAiMention,
+} from '../utils/aiMention';
+import { AdminSupportModal } from './AdminSupportModal';
+import { ContactProfileSheet } from './ContactProfileSheet';
 import { ReadReceipt } from './ReadReceipt';
 import { RoomInfoDrawer } from './RoomInfoDrawer';
 import {
@@ -191,6 +209,7 @@ export function ChatWorkspace({
   const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [aiThinkingRoomIds, setAiThinkingRoomIds] = useState<number[]>([]);
 
   // In-room message search (with optional date)
   const [msgSearchOpen, setMsgSearchOpen] = useState(false);
@@ -204,7 +223,13 @@ export function ChatWorkspace({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [soundPrefs, setSoundPrefs] = useState<SoundPreferences>(() => loadSoundPreferences());
   const [soundMenuOpen, setSoundMenuOpen] = useState(false);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const headerMoreRef = useRef<HTMLDivElement>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [contactProfileOpen, setContactProfileOpen] = useState(false);
+  const [contactProfilePanel, setContactProfilePanel] = useState<
+    'main' | 'encryption' | 'chatLock' | 'storage' | 'disappearing' | 'lists' | 'report'
+  >('main');
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [editRoomModalOpen, setEditRoomModalOpen] = useState(false);
   const [joinModalOpen, setJoinModalOpen] = useState(false);
@@ -212,6 +237,7 @@ export function ChatWorkspace({
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
   const [eventModalOpen, setEventModalOpen] = useState(false);
   const [forwardMsgId, setForwardMsgId] = useState<number | null>(null);
@@ -231,6 +257,8 @@ export function ChatWorkspace({
   );
   const [contextMenuMsg, setContextMenuMsg] = useState<ChatMessage | null>(null);
   const [pressingMsgId, setPressingMsgId] = useState<number | null>(null);
+  const [releasedMsgId, setReleasedMsgId] = useState<number | null>(null);
+  const reboundTimerRef = useRef<number | null>(null);
   const [infoModalMsg, setInfoModalMsg] = useState<ChatMessage | null>(null);
   const [starredModalOpen, setStarredModalOpen] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -246,6 +274,7 @@ export function ChatWorkspace({
     loadAudioDevicePreferences(),
   );
   const [audioSettingsOpen, setAudioSettingsOpen] = useState(false);
+  const [bubbleCustomizerOpen, setBubbleCustomizerOpen] = useState(false);
   const [activeCall, setActiveCall] = useState<ActiveCallSession | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
@@ -308,8 +337,33 @@ export function ChatWorkspace({
   useEffect(() => {
     return () => {
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
+      if (reboundTimerRef.current) window.clearTimeout(reboundTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    setHeaderMoreOpen(false);
+  }, [activeRoomId]);
+
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-header-more-trigger="true"]')) return;
+      if (headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
+        setHeaderMoreOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHeaderMoreOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [headerMoreOpen]);
 
   // Load appearance/privacy settings once
   useEffect(() => {
@@ -421,7 +475,16 @@ export function ChatWorkspace({
     [rooms],
   );
 
+  // Keep browser tab title synced with live unread message badge
+  useEffect(() => {
+    document.title = formatDocumentTitle(totalUnreadCount, BASE_DOCUMENT_TITLE);
+    return () => {
+      document.title = BASE_DOCUMENT_TITLE;
+    };
+  }, [totalUnreadCount]);
+
   const messageGroups = useMemo(() => groupMessagesForDisplay(messages), [messages]);
+  const entryDelayMap = useMemo(() => buildBubbleEntryDelayMap(messages), [messages]);
   const lastOutgoingMsgKey = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       if (messages[i].sender.id === user.id) {
@@ -619,6 +682,11 @@ export function ChatWorkspace({
 
         const type = typeof data['type'] === 'string' ? data['type'] : '';
 
+        if (type.startsWith('live:')) {
+          window.dispatchEvent(new CustomEvent('obrol:live-ws', { detail: data }));
+          return;
+        }
+
         if (type === 'auth:ok') {
           reconnectAttemptRef.current = 0;
           setWsState('connected');
@@ -693,7 +761,7 @@ export function ChatWorkspace({
               if (!room?.isMuted && !iosPrefsRef.current.doNotDisturb) {
                 playIncomingSound(soundPrefsRef.current, document.hidden);
               }
-              if (soundPrefsRef.current.browserNotifications && !room?.isMuted && !iosPrefsRef.current.doNotDisturb) {
+              if (soundPrefsRef.current.browserNotifications && !room?.isMuted && !room?.isArchived && !iosPrefsRef.current.doNotDisturb) {
                 showBrowserNotification({
                   title: `${incoming.sender.displayName} · ${room?.name || 'Obrol'}`,
                   body: iosPrefsRef.current.notificationPreview
@@ -704,6 +772,7 @@ export function ChatWorkspace({
                   onClick: () => {
                     setActiveTab('chats');
                     setActiveRoomId(roomId);
+                    setMobileShowChat(true);
                   },
                 });
               }
@@ -841,7 +910,7 @@ export function ChatWorkspace({
 
           if (!isCurrentRoom && isFromOther) {
             const room = roomsRef.current.find((r) => r.id === roomId);
-            if (!room?.isMuted && !iosPrefsRef.current.doNotDisturb) {
+            if (!room?.isMuted && !room?.isArchived && !iosPrefsRef.current.doNotDisturb) {
               playIncomingSound(soundPrefsRef.current, true);
               if (soundPrefsRef.current.browserNotifications) {
                 showBrowserNotification({
@@ -1339,6 +1408,39 @@ export function ChatWorkspace({
         body,
       }),
     );
+
+    const mention = parseAiMention(body);
+    if (mention.hasMention) {
+      const targetRoomId = activeRoomId;
+      setAiThinkingRoomIds((prev) => (prev.includes(targetRoomId) ? prev : [...prev, targetRoomId]));
+      void authFetch(`/api/rooms/${targetRoomId}/ai-ask`, {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: mention.prompt,
+          replyToMessageId: null,
+        }),
+      })
+        .then(async (res) => {
+          const data = (await res.json().catch(() => ({}))) as {
+            message?: ChatMessage;
+            error?: string;
+          };
+          if (!res.ok) {
+            setErrorBanner(data.error || 'Obrol AI gagal merespons. Coba lagi sebentar.');
+            return;
+          }
+          if (data.message && activeRoomIdRef.current === targetRoomId) {
+            setMessages((prev) => reconcileIncomingMessage(prev, data.message!));
+            scrollToBottom(true);
+          }
+        })
+        .catch(() => {
+          setErrorBanner('Koneksi terputus saat memanggil Obrol AI.');
+        })
+        .finally(() => {
+          setAiThinkingRoomIds((prev) => prev.filter((id) => id !== targetRoomId));
+        });
+    }
   };
 
   const handleSaveEdit = (messageId: number) => {
@@ -1572,6 +1674,41 @@ export function ChatWorkspace({
     window.setTimeout(() => setCopiedMsgId((cur) => (cur === msg.id ? null : cur)), 1500);
   };
 
+  const handleUpdateRoomPrefsForRoom = async (
+    targetRoomId: number,
+    patch: Partial<{
+      isPinned: boolean;
+      isMuted: boolean;
+      isArchived: boolean;
+      isFavorite: boolean;
+      isLocked: boolean;
+    }>,
+  ) => {
+    const res = await authFetch(`/api/rooms/${targetRoomId}/prefs`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    const data = (await res.json()) as { prefs?: Partial<RoomSummary>; error?: string };
+    if (!res.ok) {
+      setErrorBanner(data.error || 'Gagal menyimpan preferensi obrolan.');
+      return;
+    }
+    setRooms((prev) =>
+      prev.map((r) => (r.id === targetRoomId ? { ...r, ...patch } : r)),
+    );
+    if (patch.isArchived === true) {
+      showToast('Obrolan dipindahkan ke Arsip.');
+    } else if (patch.isArchived === false) {
+      showToast('Obrolan dikembalikan dari Arsip.');
+    } else if (patch.isPinned === true) {
+      showToast('Obrolan disematkan.');
+    } else if (patch.isPinned === false) {
+      showToast('Sematan obrolan dilepas.');
+    } else {
+      showToast('Preferensi obrolan diperbarui.');
+    }
+  };
+
   const handleUpdateRoomPrefs = async (
     patch: Partial<{
       isPinned: boolean;
@@ -1582,19 +1719,7 @@ export function ChatWorkspace({
     }>,
   ) => {
     if (!activeRoomId) return;
-    const res = await authFetch(`/api/rooms/${activeRoomId}/prefs`, {
-      method: 'PATCH',
-      body: JSON.stringify(patch),
-    });
-    const data = (await res.json()) as { prefs?: Partial<RoomSummary>; error?: string };
-    if (!res.ok) {
-      setErrorBanner(data.error || 'Gagal menyimpan preferensi obrolan.');
-      return;
-    }
-    setRooms((prev) =>
-      prev.map((r) => (r.id === activeRoomId ? { ...r, ...patch } : r)),
-    );
-    showToast('Preferensi obrolan diperbarui.');
+    await handleUpdateRoomPrefsForRoom(activeRoomId, patch);
   };
 
   const handleUpdateRoomSettings = async (
@@ -1710,6 +1835,24 @@ export function ChatWorkspace({
     setPressingMsgId(null);
   };
 
+  const triggerBubbleRebound = (msgId: number) => {
+    setReleasedMsgId(msgId);
+    if (reboundTimerRef.current) window.clearTimeout(reboundTimerRef.current);
+    reboundTimerRef.current = window.setTimeout(() => {
+      setReleasedMsgId((cur) => (cur === msgId ? null : cur));
+      reboundTimerRef.current = null;
+    }, BUBBLE_REBOUND_MS);
+  };
+
+  const handleMsgPointerRelease = (msg: ChatMessage) => {
+    const wasPressing = pressingMsgId === msg.id && !longPressFiredRef.current;
+    cancelLongPress();
+    if (wasPressing && msg.id > 0 && !msg.pending && editingMsgId !== msg.id) {
+      triggerHaptic(iosPrefsRef.current.hapticsEnabled, 6);
+      triggerBubbleRebound(msg.id);
+    }
+  };
+
   const handleMsgPointerDown = (e: React.PointerEvent<HTMLElement>, msg: ChatMessage) => {
     if (msg.id <= 0 || msg.pending || editingMsgId === msg.id || selectMode) return;
     if (e.button === 2) return;
@@ -1718,12 +1861,14 @@ export function ChatWorkspace({
 
     longPressFiredRef.current = false;
     longPressStartRef.current = { x: e.clientX, y: e.clientY };
+    setReleasedMsgId(null);
     setPressingMsgId(msg.id);
     if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
     longPressTimerRef.current = window.setTimeout(() => {
       longPressFiredRef.current = true;
       setPressingMsgId(null);
       triggerHaptic(iosPrefsRef.current.hapticsEnabled, 14);
+      triggerBubbleRebound(msg.id);
       setContextMenuMsg(msg);
     }, 420);
   };
@@ -1818,6 +1963,7 @@ export function ChatWorkspace({
 
   const navItems: Array<{ key: NavTab; label: string; icon: typeof MessageSquareText; badge?: number }> = [
     { key: 'chats', label: t('nav.chats'), icon: MessageSquareText, badge: totalUnreadCount },
+    { key: 'live', label: t('nav.live'), icon: Radio },
     { key: 'updates', label: t('nav.updates'), icon: CircleDashed },
     { key: 'location', label: t('nav.location'), icon: MapPin },
     { key: 'communities', label: t('nav.communities'), icon: Users },
@@ -1868,6 +2014,17 @@ export function ChatWorkspace({
         </div>
 
         <div className="flex flex-col items-center gap-2">
+          <NontonFilmButton variant="rail" />
+          <button
+            type="button"
+            onClick={() => setSupportOpen(true)}
+            title="Chat Admin & Laporkan"
+            aria-label="Chat Admin & Laporkan"
+            className="animate-support-fab-glow relative inline-flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 via-teal-600 to-sky-600 text-white border border-white/25 hover:scale-105 active:scale-95 transition-transform cursor-pointer"
+          >
+            <Headphones className="h-4.5 w-4.5" aria-hidden="true" />
+            <span className="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-[#34C759] ring-2 ring-teal-700 animate-presence-ping" />
+          </button>
           <button
             type="button"
             onClick={() => setAiModalOpen(true)}
@@ -1941,6 +2098,7 @@ export function ChatWorkspace({
                 onOpenNewDm={() => setNewDmModalOpen(true)}
                 onOpenSelfChat={() => void handleOpenSelfChat()}
                 onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+                onQuickUpdatePrefs={(roomId, patch) => void handleUpdateRoomPrefsForRoom(roomId, patch)}
               />
             </div>
 
@@ -1949,7 +2107,7 @@ export function ChatWorkspace({
               {activeRoom ? (
                 <>
                   {/* Top iOS frosted header */}
-                  <header className="ios-glass flex h-16 items-center justify-between gap-2 sm:gap-3 border-b border-black/[0.08] dark:border-white/[0.1] px-3 sm:px-5 shrink-0">
+                  <header className="ios-glass relative z-20 flex h-16 items-center justify-between gap-2 sm:gap-3 border-b border-black/[0.08] dark:border-white/[0.1] px-2.5 sm:px-5 shrink-0">
                     {selectMode ? (
                       <div className="flex w-full items-center justify-between gap-3">
                         <button
@@ -1978,67 +2136,104 @@ export function ChatWorkspace({
                       </div>
                     ) : (
                     <>
-                    <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+                    <div className="flex flex-1 items-center gap-1.5 sm:gap-3 min-w-0">
                       <button
                         type="button"
                         onClick={() => setMobileShowChat(false)}
                         aria-label="Kembali ke daftar ruang"
-                        className="inline-flex lg:hidden h-9 w-9 shrink-0 items-center justify-center rounded-full ios-accent-text hover:bg-black/[0.05] dark:hover:bg-white/[0.1] cursor-pointer"
+                        className="inline-flex lg:hidden h-8 w-8 sm:h-9 sm:w-9 -ml-1 shrink-0 items-center justify-center rounded-full ios-accent-text hover:bg-black/[0.05] dark:hover:bg-white/[0.1] cursor-pointer"
                       >
-                        <ArrowLeft className="h-5.5 w-5.5" aria-hidden="true" />
+                        <ArrowLeft className="h-5 w-5 sm:h-5.5 sm:w-5.5" aria-hidden="true" />
                       </button>
 
-                      {activeRoom.isSelfChat ? (
-                        <span className="hidden sm:inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full ios-accent-bg text-white">
-                          <Bookmark className="h-4.5 w-4.5" aria-hidden="true" />
-                        </span>
-                      ) : activeRoom.isDirect && activeRoom.dmPartner ? (
-                        <Avatar
-                          name={activeRoom.dmPartner.displayName}
-                          avatarUrl={activeRoom.dmPartner.avatarUrl}
-                          seed={activeRoom.dmPartner.uid}
-                          size="md"
-                          online={onlineSet.has(activeRoom.dmPartner.id)}
-                        />
-                      ) : (
-                        <span
-                          aria-hidden="true"
-                          className="hidden sm:inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                      {activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContactProfilePanel('main');
+                            setContactProfileOpen(true);
+                          }}
+                          aria-label={`Lihat profil ${activeRoom.dmPartner.displayName || activeRoom.name}`}
+                          title={activeRoom.dmPartner.displayName || activeRoom.name}
+                          className="group flex flex-1 items-center gap-2.5 sm:gap-3 min-w-0 rounded-xl px-1.5 py-1 hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors cursor-pointer text-left"
                         >
-                          {activeRoom.isPrivate ? <Lock className="h-4 w-4" /> : <Hash className="h-4 w-4" />}
-                        </span>
-                      )}
-
-                      <div className="min-w-0">
-                        <h1 className="truncate text-sm sm:text-base font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                          <span className="truncate">{activeRoom.name}</span>
-                          {activeRoom.disappearingSeconds && (
-                            <span title={`Pesan sementara: ${formatDisappearingLabel(activeRoom.disappearingSeconds)}`} className="shrink-0 text-teal-700 dark:text-teal-400">
-                              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                            </span>
-                          )}
-                        </h1>
-                        <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          <Avatar
+                            name={activeRoom.dmPartner.displayName || activeRoom.name}
+                            avatarUrl={activeRoom.dmPartner.avatarUrl}
+                            seed={activeRoom.dmPartner.uid}
+                            size="md"
+                            online={onlineSet.has(activeRoom.dmPartner.id)}
+                            pulseRing
+                          />
+                          <div className="min-w-0 flex-1 overflow-hidden">
+                            <h1 className="flex min-w-0 items-center gap-1 text-[15px] sm:text-base font-semibold leading-snug text-slate-900 dark:text-white group-hover:text-teal-700 dark:group-hover:text-teal-300 transition-colors">
+                              <span className="truncate">{activeRoom.dmPartner.displayName || activeRoom.name}</span>
+                              {activeRoom.disappearingSeconds && (
+                                <span title={`Pesan sementara: ${formatDisappearingLabel(activeRoom.disappearingSeconds)}`} className="shrink-0 text-teal-700 dark:text-teal-400">
+                                  <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                                </span>
+                              )}
+                              <span
+                                title="Terenkripsi secara end-to-end"
+                                className="shrink-0 text-emerald-600 dark:text-emerald-400"
+                              >
+                                <Lock className="h-3 w-3" aria-hidden="true" />
+                              </span>
+                            </h1>
+                            <div className="flex min-w-0 items-center gap-1 text-[11.5px] sm:text-xs leading-snug text-slate-500 dark:text-slate-400 overflow-hidden">
+                              <span className={`shrink-0 ${onlineSet.has(activeRoom.dmPartner.id) ? 'text-emerald-700 dark:text-emerald-400 font-medium' : ''}`}>
+                                {onlineSet.has(activeRoom.dmPartner.id) ? 'Online' : 'Offline'}
+                              </span>
+                              <span aria-hidden="true" className="hidden sm:inline shrink-0">·</span>
+                              <span className="hidden sm:inline truncate text-[11px] text-slate-400 dark:text-slate-500 group-hover:text-teal-600 dark:group-hover:text-teal-400 transition-colors">
+                                Ketuk untuk info kontak
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      ) : (
+                        <>
                           {activeRoom.isSelfChat ? (
-                            <span>Catatan pribadi Anda</span>
-                          ) : activeRoom.isDirect && activeRoom.dmPartner ? (
-                            <span className={onlineSet.has(activeRoom.dmPartner.id) ? 'text-emerald-700 dark:text-emerald-400 font-medium' : ''}>
-                              {onlineSet.has(activeRoom.dmPartner.id) ? 'Online' : 'Offline'}
+                            <span className="hidden sm:inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full ios-accent-bg text-white">
+                              <Bookmark className="h-4.5 w-4.5" aria-hidden="true" />
                             </span>
                           ) : (
-                            <>
-                              <span className="tabular-nums">{members.length || activeRoom.memberCount} anggota</span>
-                              <span aria-hidden="true">·</span>
-                              <span className="tabular-nums text-emerald-700 dark:text-emerald-400">
-                                {onlineInRoomCount} online
-                              </span>
-                            </>
+                            <span
+                              aria-hidden="true"
+                              className="hidden sm:inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                            >
+                              {activeRoom.isPrivate ? <Lock className="h-4 w-4" /> : <Hash className="h-4 w-4" />}
+                            </span>
                           )}
-                        </div>
-                      </div>
+
+                          <div className="min-w-0 flex-1 overflow-hidden">
+                            <h1 className="flex min-w-0 items-center gap-1.5 text-[15px] sm:text-base font-semibold leading-snug text-slate-900 dark:text-white">
+                              <span className="truncate">{activeRoom.name}</span>
+                              {activeRoom.disappearingSeconds && (
+                                <span title={`Pesan sementara: ${formatDisappearingLabel(activeRoom.disappearingSeconds)}`} className="shrink-0 text-teal-700 dark:text-teal-400">
+                                  <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                                </span>
+                              )}
+                            </h1>
+                            <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] sm:text-xs leading-snug text-slate-500 dark:text-slate-400 overflow-hidden">
+                              {activeRoom.isSelfChat ? (
+                                <span className="truncate">Catatan pribadi Anda</span>
+                              ) : (
+                                <>
+                                  <span className="tabular-nums shrink-0">{members.length || activeRoom.memberCount} anggota</span>
+                                  <span aria-hidden="true" className="shrink-0">·</span>
+                                  <span className="tabular-nums truncate text-emerald-700 dark:text-emerald-400">
+                                    {onlineInRoomCount} online
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
 
-                    <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                    <div className="relative flex items-center gap-1 sm:gap-1.5 shrink-0">
                       {activeRoom.isDirect && activeRoom.dmPartner && (
                         <>
                           <button
@@ -2086,7 +2281,7 @@ export function ChatWorkspace({
                             onClick={() => setAudioSettingsOpen(true)}
                             aria-label="Pengaturan audio"
                             title="Pengaturan mikrofon & speaker"
-                            className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
+                            className="hidden xl:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                           >
                             <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
                           </button>
@@ -2098,9 +2293,19 @@ export function ChatWorkspace({
                         onClick={() => setAiModalOpen(true)}
                         aria-label="Ringkas atau tanya Asisten AI"
                         title="Asisten AI"
-                        className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/60 cursor-pointer"
+                        className="hidden xl:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/60 cursor-pointer"
                       >
                         <Sparkles className="h-4 w-4" aria-hidden="true" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setBubbleCustomizerOpen(true)}
+                        aria-label="Kustomisasi warna gelembung pesan"
+                        title="Warna & gradien gelembung"
+                        className="hidden xl:inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                      >
+                        <Palette className="h-4 w-4" aria-hidden="true" />
                       </button>
 
                       <button
@@ -2123,49 +2328,217 @@ export function ChatWorkspace({
                         <Search className="h-4 w-4" aria-hidden="true" />
                       </button>
 
-                      <div className="relative">
-                        <button
-                          type="button"
-                          data-sound-menu-trigger="true"
-                          onClick={() => setSoundMenuOpen((o) => !o)}
-                          aria-label="Pengaturan notifikasi suara"
-                          aria-expanded={soundMenuOpen}
-                          title={soundPrefs.enabled ? 'Suara notifikasi aktif' : 'Suara notifikasi senyap'}
-                          className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
-                            soundMenuOpen
-                              ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
-                          }`}
-                        >
-                          {soundPrefs.enabled ? (
-                            <Volume2 className="h-4 w-4" aria-hidden="true" />
-                          ) : (
-                            <VolumeX className="h-4 w-4 text-slate-400" aria-hidden="true" />
-                          )}
-                        </button>
-                        {soundMenuOpen && (
-                          <SoundMenu
-                            prefs={soundPrefs}
-                            onChange={setSoundPrefs}
-                            onClose={() => setSoundMenuOpen(false)}
-                          />
+                      <button
+                        type="button"
+                        data-sound-menu-trigger="true"
+                        onClick={() => {
+                          setHeaderMoreOpen(false);
+                          setSoundMenuOpen((o) => !o);
+                        }}
+                        aria-label="Pengaturan notifikasi suara"
+                        aria-expanded={soundMenuOpen}
+                        title={soundPrefs.enabled ? 'Suara notifikasi aktif' : 'Suara notifikasi senyap'}
+                        className={`hidden xl:inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                          soundMenuOpen
+                            ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {soundPrefs.enabled ? (
+                          <Volume2 className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <VolumeX className="h-4 w-4 text-slate-400" aria-hidden="true" />
                         )}
-                      </div>
+                      </button>
 
                       <button
                         type="button"
-                        onClick={() => setInfoOpen((o) => !o)}
-                        aria-label={infoOpen ? 'Tutup info ruang' : 'Buka info ruang'}
-                        aria-expanded={infoOpen}
-                        className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          infoOpen
+                        onClick={() => {
+                          if (activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat) {
+                            setContactProfilePanel('main');
+                            setContactProfileOpen(true);
+                          } else {
+                            setInfoOpen((o) => !o);
+                          }
+                        }}
+                        aria-label={
+                          activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                            ? 'Buka profil kontak'
+                            : infoOpen
+                              ? 'Tutup info ruang'
+                              : 'Buka info ruang'
+                        }
+                        aria-expanded={
+                          activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                            ? contactProfileOpen
+                            : infoOpen
+                        }
+                        title={
+                          activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                            ? 'Profil Kontak'
+                            : 'Info Ruang'
+                        }
+                        className={`hidden sm:inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          (activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                            ? contactProfileOpen
+                            : infoOpen)
                             ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-300'
                             : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
                         }`}
                       >
                         <Info className="h-4 w-4" aria-hidden="true" />
-                        <span className="hidden md:inline">Info Ruang</span>
+                        <span className="hidden xl:inline">
+                          {activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                            ? 'Profil Kontak'
+                            : 'Info Ruang'}
+                        </span>
                       </button>
+
+                      <button
+                        type="button"
+                        data-header-more-trigger="true"
+                        onClick={() => {
+                          setSoundMenuOpen(false);
+                          setHeaderMoreOpen((o) => !o);
+                        }}
+                        aria-label="Opsi obrolan lainnya"
+                        aria-expanded={headerMoreOpen}
+                        title="Opsi lainnya"
+                        className={`inline-flex xl:hidden h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+                          headerMoreOpen
+                            ? 'border-teal-700 bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-400'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                      </button>
+
+                      {headerMoreOpen && (
+                        <div
+                          ref={headerMoreRef}
+                          role="menu"
+                          aria-label="Opsi obrolan"
+                          className="absolute right-0 top-full mt-2 z-40 w-56 rounded-2xl border border-black/[0.08] dark:border-white/[0.12] bg-white/95 dark:bg-[#1C1C1E]/95 backdrop-blur-xl p-1.5 shadow-xl animate-ios-context-pop"
+                        >
+                          {activeRoom.isDirect && activeRoom.dmPartner && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setHeaderMoreOpen(false);
+                                void handleStartCall(
+                                  {
+                                    id: activeRoom.dmPartner!.id,
+                                    uid: activeRoom.dmPartner!.uid,
+                                    displayName: activeRoom.dmPartner!.displayName,
+                                    avatarUrl: activeRoom.dmPartner!.avatarUrl,
+                                    authProvider: 'phone',
+                                  },
+                                  'video',
+                                );
+                              }}
+                              className="flex sm:hidden w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-slate-800 dark:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                            >
+                              <Video className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                              <span>Panggilan video</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setBubbleCustomizerOpen(true);
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-slate-800 dark:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                          >
+                            <Palette className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                            <span>Warna gelembung</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-sound-menu-trigger="true"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setSoundMenuOpen(true);
+                            }}
+                            className="flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-slate-800 dark:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              {soundPrefs.enabled ? (
+                                <Volume2 className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <VolumeX className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                              )}
+                              <span className="truncate">Notifikasi suara</span>
+                            </span>
+                            <span className="text-[11px] text-slate-400 shrink-0">
+                              {soundPrefs.enabled ? 'Aktif' : 'Senyap'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setAiModalOpen(true);
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 cursor-pointer"
+                          >
+                            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                            <span>Asisten AI</span>
+                          </button>
+
+                          {activeRoom.isDirect && activeRoom.dmPartner && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setHeaderMoreOpen(false);
+                                setAudioSettingsOpen(true);
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-slate-800 dark:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                            >
+                              <SlidersHorizontal className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                              <span>Pengaturan audio</span>
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              if (activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat) {
+                                setContactProfilePanel('main');
+                                setContactProfileOpen(true);
+                              } else {
+                                setInfoOpen((o) => !o);
+                              }
+                            }}
+                            className="flex sm:hidden w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-[13.5px] font-medium text-slate-800 dark:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer"
+                          >
+                            <Info className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                            <span>
+                              {activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat
+                                ? 'Profil kontak'
+                                : 'Info ruang'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {soundMenuOpen && (
+                        <SoundMenu
+                          prefs={soundPrefs}
+                          onChange={setSoundPrefs}
+                          onClose={() => setSoundMenuOpen(false)}
+                        />
+                      )}
                     </div>
                     </>
                     )}
@@ -2311,6 +2684,30 @@ export function ChatWorkspace({
                     aria-label={`Pesan di ${activeRoom.name}`}
                     className={`flex-1 overflow-y-auto chat-scrollbar px-4 py-5 sm:px-6 ${wallpaperCls}`}
                   >
+                    {activeRoom.isDirect && activeRoom.dmPartner && !activeRoom.isSelfChat && (
+                      <div className="mb-4 flex justify-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContactProfilePanel('encryption');
+                            setContactProfileOpen(true);
+                          }}
+                          className="animate-e2e-shield group inline-flex max-w-md items-center gap-2.5 rounded-2xl border border-amber-300/70 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-950/45 backdrop-blur-md px-3.5 py-2 text-left shadow-xs hover:scale-[1.015] active:scale-[0.99] transition-all cursor-pointer"
+                        >
+                          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-500/15 dark:bg-amber-400/15 text-amber-700 dark:text-amber-300">
+                            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                          </span>
+                          <span className="text-[11.5px] leading-snug text-amber-950 dark:text-amber-100">
+                            <span className="font-semibold">
+                              Pesan pribadi Anda terenkripsi secara end-to-end.
+                            </span>{' '}
+                            <span className="text-amber-800/90 dark:text-amber-200/85 group-hover:underline">
+                              Ketuk untuk pindai kode QR &amp; bandingkan 60 digit.
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
                     {loadingMessages ? (
                       <div className="space-y-4 max-w-2xl" aria-label="Memuat pesan">
                         {[1, 2, 3].map((i) => (
@@ -2349,6 +2746,9 @@ export function ChatWorkspace({
 
                             {group.clusters.map((cluster) => {
                               const isMine = cluster.senderId === user.id;
+                              const isAiCluster =
+                                cluster.sender.uid === OBROL_AI_BOT_UID ||
+                                cluster.messages.some((m) => isAiBotMessage(m));
                               return (
                                 <div
                                   key={`${group.dateKey}-${cluster.messages[0].id}-${cluster.messages[0].clientTempId ?? ''}`}
@@ -2356,21 +2756,42 @@ export function ChatWorkspace({
                                 >
                                   {!isMine && (
                                     <div className="mt-0.5 shrink-0">
-                                      <Avatar
-                                        name={cluster.sender.displayName}
-                                        avatarUrl={cluster.sender.avatarUrl}
-                                        seed={cluster.sender.uid}
-                                        size="sm"
-                                        online={onlineSet.has(cluster.sender.id)}
-                                      />
+                                      {isAiCluster ? (
+                                        <span
+                                          aria-label={OBROL_AI_DISPLAY_NAME}
+                                          className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-[#5856D6] via-[#7C3AED] to-[#EC4899] text-white shadow-sm ring-2 ring-[#7C3AED]/20"
+                                        >
+                                          <Sparkles className="h-4 w-4" aria-hidden="true" />
+                                        </span>
+                                      ) : (
+                                        <Avatar
+                                          name={cluster.sender.displayName}
+                                          avatarUrl={cluster.sender.avatarUrl}
+                                          seed={cluster.sender.uid}
+                                          size="sm"
+                                          online={onlineSet.has(cluster.sender.id)}
+                                        />
+                                      )}
                                     </div>
                                   )}
 
                                   <div className={`flex max-w-[85%] sm:max-w-[72%] flex-col gap-1.5 ${isMine ? 'items-end' : 'items-start'}`}>
-                                    <div className={`flex items-baseline gap-2 px-1 text-xs ${isMine ? 'flex-row-reverse' : ''}`}>
-                                      <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                    <div className={`flex items-center gap-1.5 px-1 text-xs ${isMine ? 'flex-row-reverse' : ''}`}>
+                                      <span
+                                        className={`font-semibold ${
+                                          isAiCluster
+                                            ? 'text-[#6D28D9] dark:text-[#C4B5FD]'
+                                            : 'text-slate-800 dark:text-slate-200'
+                                        }`}
+                                      >
                                         {isMine ? 'Anda' : cluster.sender.displayName}
                                       </span>
+                                      {isAiCluster && (
+                                        <span className="inline-flex items-center gap-0.5 rounded-full bg-[#7C3AED]/15 px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide text-[#6D28D9] dark:text-[#C4B5FD]">
+                                          <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                                          AI
+                                        </span>
+                                      )}
                                       <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500">
                                         {formatMessageTime(cluster.messages[0].createdAt)}
                                       </span>
@@ -2395,13 +2816,15 @@ export function ChatWorkspace({
                                       );
                                       const reactions = msg.reactions ?? [];
 
+                                      const entryDelayClass = entryDelayMap.get(msgKey) ?? '';
+
                                       return (
                                         <div
                                           key={msg.clientTempId || msg.id}
                                           id={msg.id > 0 ? `chat-msg-${msg.id}` : undefined}
                                           className={`group relative flex flex-col w-full ${
                                             reactionPickerMsgId === msg.id ? 'z-40' : 'hover:z-30'
-                                          } ${isMine ? 'items-end animate-msg-in-right' : 'items-start animate-msg-in-left'} rounded-xl transition-colors ${
+                                          } ${isMine ? 'items-end animate-msg-in-right' : 'items-start animate-msg-in-left'} ${entryDelayClass} rounded-xl transition-colors ${
                                             isHighlighted ? 'animate-msg-highlight px-1 py-0.5' : ''
                                           } ${selectMode && isSelected ? 'ios-accent-soft px-2 py-1' : ''}`}
                                         >
@@ -2421,12 +2844,12 @@ export function ChatWorkspace({
                                               </button>
                                             )}
 
-                                            {/* iOS Bubble with long-press + right-click context menu */}
+                                            {/* iOS Bubble with spring press, rebound & long-press menu */}
                                             <div
                                               data-pressing={pressingMsgId === msg.id ? 'true' : undefined}
                                               onPointerDown={(e) => handleMsgPointerDown(e, msg)}
                                               onPointerMove={handleMsgPointerMove}
-                                              onPointerUp={cancelLongPress}
+                                              onPointerUp={() => handleMsgPointerRelease(msg)}
                                               onPointerCancel={cancelLongPress}
                                               onPointerLeave={cancelLongPress}
                                               onClick={() => {
@@ -2441,26 +2864,32 @@ export function ChatWorkspace({
                                               onDoubleClick={(e) => {
                                                 if (msg.id <= 0 || msg.pending || isEditing || selectMode) return;
                                                 e.stopPropagation();
-                                                triggerHaptic(iosPrefs.hapticsEnabled, 10);
+                                                triggerHaptic(iosPrefsRef.current.hapticsEnabled, 10);
+                                                triggerBubbleRebound(msg.id);
                                                 setReactionPickerMsgId((cur) => (cur === msg.id ? null : msg.id));
                                               }}
                                               onContextMenu={(e) => {
                                                 if (msg.id <= 0 || msg.pending || isEditing) return;
                                                 e.preventDefault();
                                                 cancelLongPress();
-                                                triggerHaptic(iosPrefs.hapticsEnabled, 10);
+                                                triggerHaptic(iosPrefsRef.current.hapticsEnabled, 10);
+                                                triggerBubbleRebound(msg.id);
                                                 setContextMenuMsg(msg);
                                               }}
-                                              className={`ios-pressable-msg ${bubbleShape} ${fontSizeCls} break-words ${
+                                              className={`ios-pressable-msg ${
+                                                isMine ? 'ios-pressable-sent' : 'ios-pressable-received'
+                                              } ${releasedMsgId === msg.id ? 'animate-bubble-rebound' : ''} ${bubbleShape} ${fontSizeCls} break-words ${
                                                 isMine
                                                   ? msg.failed
                                                     ? 'bg-[#FF3B30]/15 text-[#FF3B30] border border-[#FF3B30]/30'
-                                                    : 'ios-accent-bg text-white shadow-[0_1px_2px_rgba(0,0,0,0.08)]'
-                                                  : 'bg-[#E9E9EB] dark:bg-[#262629] text-black dark:text-white'
+                                                    : 'ios-bubble-sent shadow-[0_1px_2px_rgba(0,0,0,0.08)]'
+                                                  : isAiBotMessage(msg)
+                                                    ? 'bg-gradient-to-br from-[#F5F3FF] to-[#EEF2FF] dark:from-[#1E1B33] dark:to-[#171A2B] text-[#1E1B4B] dark:text-[#F5F3FF] border border-[#7C3AED]/20 dark:border-[#8B5CF6]/35 shadow-sm'
+                                                    : 'bg-[#E9E9EB] dark:bg-[#262629] text-black dark:text-white'
                                               } ${msg.pending ? 'opacity-70' : ''} ${selectMode ? 'cursor-pointer' : ''}`}
                                             >
                                               {msg.forwardedFromName && (
-                                                <div className={`mb-1 flex items-center gap-1 text-[11px] italic ${isMine ? 'text-teal-100/80' : 'text-slate-400'}`}>
+                                                <div className={`mb-1 flex items-center gap-1 text-[11px] italic ${isMine ? 'opacity-80' : 'text-slate-400'}`}>
                                                   <Forward className="h-3 w-3 shrink-0" />
                                                   <span>Diteruskan dari {msg.forwardedFromName}</span>
                                                 </div>
@@ -2472,7 +2901,7 @@ export function ChatWorkspace({
                                                   onClick={() => jumpToMessage(msg.replyTo!.id)}
                                                   className={`mb-2 block w-full text-left rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
                                                     isMine
-                                                      ? 'bg-teal-800/70 text-teal-50 hover:bg-teal-800'
+                                                      ? 'bg-black/15 hover:bg-black/25'
                                                       : 'bg-slate-200/80 dark:bg-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
                                                   }`}
                                                 >
@@ -2489,7 +2918,7 @@ export function ChatWorkspace({
                                               {/* View-Once message */}
                                               {msg.isViewOnce ? (
                                                 msg.viewOnceOpenedAt ? (
-                                                  <div className={`inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs italic ${isMine ? 'bg-teal-800/50 text-teal-100' : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300'}`}>
+                                                  <div className={`inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs italic ${isMine ? 'bg-black/15 opacity-90' : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300'}`}>
                                                     <EyeOff className="h-3.5 w-3.5 shrink-0" />
                                                     <span>Media sekali lihat sudah dibuka</span>
                                                   </div>
@@ -2499,7 +2928,7 @@ export function ChatWorkspace({
                                                     onClick={() => void handleOpenViewOnce(msg.id)}
                                                     className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium cursor-pointer transition-colors ${
                                                       isMine
-                                                        ? 'border-white/40 bg-teal-800/50 text-white hover:bg-teal-800'
+                                                        ? 'border-current/35 bg-black/15 hover:bg-black/25'
                                                         : 'border-teal-600/50 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 hover:bg-teal-100'
                                                     }`}
                                                   >
@@ -2837,21 +3266,38 @@ export function ChatWorkspace({
                       Hanya pemilik dan admin grup yang dapat mengirim pesan di ruang ini.
                     </div>
                   ) : (
-                    <MessageComposer
-                      roomId={activeRoom.id}
-                      roomName={activeRoom.name}
-                      replyTo={replyTo}
-                      disabled={wsState === 'offline'}
-                      uploading={uploading}
-                      isGroupRoom={!activeRoom.isDirect && !activeRoom.isSelfChat}
-                      enterToSend={iosPrefs.enterToSend}
-                      onCancelReply={() => setReplyTo(null)}
-                      onSend={(text, file, opts) => void handleSendMessage(text, file, opts)}
-                      onTypingChange={handleTypingChange}
-                      onFileError={(msg) => setErrorBanner(msg)}
-                      onOpenPoll={() => setPollModalOpen(true)}
-                      onOpenEvent={() => setEventModalOpen(true)}
-                    />
+                    <>
+                      {activeRoom && aiThinkingRoomIds.includes(activeRoom.id) && (
+                        <div className="flex items-center gap-2 border-t border-[#7C3AED]/15 bg-[#F5F3FF]/90 dark:bg-[#1E1B33]/90 px-4 py-2 text-[12.5px] font-medium text-[#6D28D9] dark:text-[#C4B5FD] shrink-0">
+                          <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-gradient-to-br from-[#5856D6] to-[#EC4899] text-white">
+                            <Sparkles className="h-3 w-3 animate-pulse" aria-hidden="true" />
+                          </span>
+                          <span>Obrol AI sedang berpikir...</span>
+                          <span className="inline-flex items-center gap-0.5 ml-0.5" aria-hidden="true">
+                            <span className="typing-dot h-1.5 w-1.5 rounded-full bg-[#7C3AED]" />
+                            <span className="typing-dot typing-dot-2 h-1.5 w-1.5 rounded-full bg-[#7C3AED]" />
+                            <span className="typing-dot typing-dot-3 h-1.5 w-1.5 rounded-full bg-[#7C3AED]" />
+                          </span>
+                        </div>
+                      )}
+                      <MessageComposer
+                        roomId={activeRoom.id}
+                        roomName={activeRoom.name}
+                        replyTo={replyTo}
+                        disabled={wsState === 'offline'}
+                        uploading={uploading}
+                        isGroupRoom={!activeRoom.isDirect && !activeRoom.isSelfChat}
+                        enterToSend={iosPrefs.enterToSend}
+                        soundPrefs={soundPrefs}
+                        doNotDisturb={iosPrefs.doNotDisturb}
+                        onCancelReply={() => setReplyTo(null)}
+                        onSend={(text, file, opts) => void handleSendMessage(text, file, opts)}
+                        onTypingChange={handleTypingChange}
+                        onFileError={(msg) => setErrorBanner(msg)}
+                        onOpenPoll={() => setPollModalOpen(true)}
+                        onOpenEvent={() => setEventModalOpen(true)}
+                      />
+                    </>
                   )}
                 </>
               ) : (
@@ -2891,7 +3337,42 @@ export function ChatWorkspace({
                 onMembersChanged={setMembers}
               />
             )}
+
+            {contactProfileOpen &&
+              activeRoom &&
+              activeRoom.isDirect &&
+              activeRoom.dmPartner &&
+              !activeRoom.isSelfChat && (
+                <ContactProfileSheet
+                  open={contactProfileOpen}
+                  initialPanel={contactProfilePanel}
+                  room={activeRoom}
+                  currentUser={user}
+                  messages={messages}
+                  isPartnerOnline={onlineSet.has(activeRoom.dmPartner.id)}
+                  onClose={() => setContactProfileOpen(false)}
+                  onUpdatePrefs={(patch) => handleUpdateRoomPrefs(patch)}
+                  onUpdateSettings={(patch) => handleUpdateRoomSettings(patch)}
+                  onChatCleared={() => {
+                    setMessages([]);
+                    setPinnedMessages([]);
+                    void fetchRooms(false);
+                  }}
+                  onNotify={showToast}
+                />
+              )}
           </>
+        )}
+
+        {activeTab === 'live' && (
+          <LiveStreamView
+            user={user}
+            onSendWs={(payload) => {
+              if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+                wsRef.current.send(JSON.stringify(payload));
+              }
+            }}
+          />
         )}
 
         {activeTab === 'updates' && <UpdatesView user={user} />}
@@ -2931,6 +3412,12 @@ export function ChatWorkspace({
             onLockNow={() => setAppLocked(true)}
             onUserUpdated={handleUserProfileUpdated}
             onSettingsChanged={setUserSettings}
+            onJumpToRoom={(roomId) => {
+              void fetchRooms(false).then(() => openRoomDirect(roomId));
+            }}
+            onRoomsUpdated={() => {
+              void fetchRooms(false);
+            }}
             onLogout={onLogout}
           />
         )}
@@ -2940,7 +3427,7 @@ export function ChatWorkspace({
       {showMobileBottomNav && (
         <nav
           aria-label={t('nav.bottomAria')}
-          className="lg:hidden ios-glass fixed bottom-0 inset-x-0 z-30 flex h-16 items-center justify-around border-t border-black/[0.08] dark:border-white/[0.12] px-0.5"
+          className="lg:hidden ios-glass fixed bottom-0 inset-x-0 z-30 flex h-16 items-center justify-around border-t border-black/[0.08] dark:border-white/[0.12] px-0.5 overflow-x-hidden"
         >
           {navItems.map((item) => {
             const active = activeTab === item.key;
@@ -2951,20 +3438,20 @@ export function ChatWorkspace({
                 type="button"
                 onClick={() => setActiveTab(item.key)}
                 className={`relative flex flex-col items-center justify-center gap-0.5 ${
-                  item.key === 'communities' ? 'flex-[1.28]' : 'flex-1'
-                } min-w-0 h-full px-0.5 text-[9.5px] font-medium tracking-[-0.02em] transition-colors cursor-pointer ${
+                  item.key === 'communities' ? 'flex-[1.22]' : 'flex-1'
+                } min-w-0 h-full px-0.5 text-[9px] font-medium tracking-[-0.02em] transition-colors cursor-pointer ${
                   active ? 'ios-accent-text' : 'text-[#8E8E93]'
                 }`}
               >
                 <span className="relative">
-                  <Icon className="h-[22px] w-[22px]" aria-hidden="true" />
+                  <Icon className="h-[20px] w-[20px]" aria-hidden="true" />
                   {Boolean(item.badge && item.badge > 0) && (
                     <span className="absolute -top-1.5 -right-2.5 inline-flex min-w-[16px] h-4 items-center justify-center rounded-full ios-accent-bg px-1 text-[9px] font-mono font-bold text-white">
                       {item.badge! > 99 ? '99+' : item.badge}
                     </span>
                   )}
                 </span>
-                <span className="whitespace-nowrap leading-tight">{item.label}</span>
+                <span className="truncate max-w-full leading-tight">{item.label}</span>
               </button>
             );
           })}
@@ -3095,6 +3582,16 @@ export function ChatWorkspace({
         }}
         onClose={() => setAudioSettingsOpen(false)}
       />
+      <BubbleColorCustomizer
+        variant="modal"
+        open={bubbleCustomizerOpen}
+        onClose={() => setBubbleCustomizerOpen(false)}
+        value={iosPrefs.bubbleGradient}
+        bubbleStyle={iosPrefs.bubbleStyle}
+        fontScale={iosPrefs.fontScale}
+        accentHex={getAccentPreset(iosPrefs.accent).hex}
+        onChange={(next) => setIosPrefs((prev) => ({ ...prev, bubbleGradient: next }))}
+      />
 
       {contextMenuMsg && (
         <MessageContextMenu
@@ -3147,6 +3644,29 @@ export function ChatWorkspace({
           onForward={(targetRoomId) => void handleForwardMultiple(targetRoomId, bulkForwardIds)}
         />
       )}
+
+      {activeTab === 'chats' && !mobileShowChat && (
+        <button
+          type="button"
+          onClick={() => setSupportOpen(true)}
+          aria-label="Chat Admin atau Laporkan"
+          className="animate-support-fab-glow lg:hidden fixed bottom-20 right-4 z-30 inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-teal-600 to-sky-600 px-3.5 py-2.5 text-[12px] font-bold text-white border border-white/25 active:scale-95 transition-transform cursor-pointer"
+        >
+          <span className="relative inline-flex items-center">
+            <Headphones className="h-4 w-4" aria-hidden="true" />
+            <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-[#34C759] ring-1 ring-teal-700 animate-presence-ping" />
+          </span>
+          <span>Admin / Lapor</span>
+        </button>
+      )}
+
+      <AdminSupportModal
+        open={supportOpen}
+        initialTab="chat"
+        defaultName={user.displayName}
+        defaultContact={user.email || user.phoneNumber || (user.username ? `@${user.username}` : '')}
+        onClose={() => setSupportOpen(false)}
+      />
 
       {appLocked && user.hasChatLockPin && (
         <AppLockOverlay onUnlocked={() => setAppLocked(false)} />

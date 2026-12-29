@@ -1,4 +1,4 @@
-export type NavTab = 'chats' | 'updates' | 'location' | 'communities' | 'calls' | 'settings';
+export type NavTab = 'chats' | 'live' | 'updates' | 'location' | 'communities' | 'calls' | 'settings';
 
 export type ChatFilter =
   | 'all'
@@ -18,7 +18,7 @@ export interface UserProfile {
   about?: string;
   displayName: string;
   avatarUrl: string | null;
-  authProvider: 'google' | 'phone' | string;
+  authProvider: 'google' | 'phone' | 'instagram' | string;
   hasTwoFactorPin?: boolean;
   hasChatLockPin?: boolean;
 }

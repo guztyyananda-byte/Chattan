@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDailyAnalyticsSeries,
   filterAdminUsers,
   formatAdminLastSeen,
   isValidUserRole,
+  parseAnalyticsDays,
   sanitizeAvatarUrl,
   validateAdminUserPatch,
   type AdminUserDTO,
@@ -108,3 +110,44 @@ test('validateAdminUserPatch validates clean edits and rejects bad inputs', () =
   assert.equal(validateAdminUserPatch({ avatarUrl: 'javascript:alert(1)' }).ok, false);
   assert.equal(validateAdminUserPatch({ email: 'not-an-email' }).ok, false);
 });
+
+test('parseAnalyticsDays strictly allows 7, 14, or 30 and defaults to 7', () => {
+  assert.equal(parseAnalyticsDays('7'), 7);
+  assert.equal(parseAnalyticsDays('14'), 14);
+  assert.equal(parseAnalyticsDays(30), 30);
+  assert.equal(parseAnalyticsDays('999'), 7);
+  assert.equal(parseAnalyticsDays(undefined), 7);
+  assert.equal(parseAnalyticsDays('abc'), 7);
+});
+
+test('buildDailyAnalyticsSeries builds contiguous zero-filled days with accurate metrics', () => {
+  const now = new Date('2026-12-25T14:00:00.000Z');
+  const series = buildDailyAnalyticsSeries(
+    7,
+    {
+      '2026-12-22': 5,
+      '2026-12-25': 9,
+    },
+    {
+      '2026-12-22': 2,
+      '2026-12-24': 1,
+      '2026-12-25': 2,
+    },
+    2,
+    now,
+    'en',
+  );
+
+  assert.equal(series.days, 7);
+  assert.equal(series.points.length, 7);
+  assert.equal(series.points[0]?.date, '2026-12-19');
+  assert.equal(series.points[0]?.messages, 0);
+  assert.equal(series.points[6]?.date, '2026-12-25');
+  assert.equal(series.points[6]?.messages, 9);
+  assert.equal(series.points[6]?.activeUsers, 2);
+  assert.equal(series.totalMessagesInRange, 14);
+  assert.equal(series.peakMessages, 9);
+  assert.equal(series.avgMessagesPerDay, 2);
+  assert.equal(series.activeUsersInRange, 2);
+});
+

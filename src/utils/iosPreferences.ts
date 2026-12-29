@@ -1,3 +1,10 @@
+import {
+  DEFAULT_BUBBLE_GRADIENT,
+  applyBubbleGradientToDom,
+  normalizeBubbleGradient,
+  type BubbleGradientConfig,
+} from './bubbleThemes';
+
 export type AccentColorKey = 'blue' | 'teal' | 'indigo' | 'green' | 'pink' | 'orange';
 export type BubbleStyleKey = 'ios' | 'rounded' | 'compact';
 export type FontScaleKey = 'small' | 'normal' | 'large' | 'xlarge';
@@ -73,6 +80,7 @@ export const IOS_ACCENT_PRESETS: IosAccentPreset[] = [
 export interface IosClientPreferences {
   accent: AccentColorKey;
   bubbleStyle: BubbleStyleKey;
+  bubbleGradient: BubbleGradientConfig;
   fontScale: FontScaleKey;
   wallpaper: WallpaperPresetKey;
   reducedMotion: boolean;
@@ -99,6 +107,7 @@ export interface IosClientPreferences {
 export const DEFAULT_IOS_PREFS: IosClientPreferences = {
   accent: 'blue',
   bubbleStyle: 'ios',
+  bubbleGradient: DEFAULT_BUBBLE_GRADIENT,
   fontScale: 'normal',
   wallpaper: 'ios-clean',
   reducedMotion: false,
@@ -146,6 +155,7 @@ export function loadIosPreferences(): IosClientPreferences {
         parsed.bubbleStyle === 'compact'
           ? parsed.bubbleStyle
           : DEFAULT_IOS_PREFS.bubbleStyle,
+      bubbleGradient: normalizeBubbleGradient(parsed.bubbleGradient),
       fontScale:
         parsed.fontScale === 'small' ||
         parsed.fontScale === 'normal' ||
@@ -193,6 +203,7 @@ export function applyIosPreferencesToDom(prefs: IosClientPreferences): void {
   root.dataset.accent = preset.key;
   root.dataset.glass = prefs.glassEffects ? 'on' : 'off';
   root.dataset.reduceMotion = prefs.reducedMotion ? 'on' : 'off';
+  applyBubbleGradientToDom(normalizeBubbleGradient(prefs.bubbleGradient));
 }
 
 export function getIosWallpaperClasses(wallpaper: string | null | undefined): string {

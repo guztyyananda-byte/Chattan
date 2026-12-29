@@ -7,10 +7,13 @@ import {
   Clock,
   Copy,
   Download,
+  FileText,
+  Film,
   Hash,
   Image as ImageIcon,
   Lock,
   MessageCircle,
+  Mic,
   Pin,
   Settings2,
   Shield,
@@ -26,6 +29,7 @@ import {
   formatMessageTime,
   type ChatMessage,
 } from '../utils/chatLogic';
+import { classifyAttachmentCategory, type MediaCategory } from '../utils/chatUxHelpers';
 import { Avatar } from './Avatar';
 
 interface RoomInfoDrawerProps {
@@ -62,12 +66,24 @@ export function RoomInfoDrawer({
   onMembersChanged,
 }: RoomInfoDrawerProps) {
   const [tab, setTab] = useState<'info' | 'media' | 'starred'>('info');
+  const [mediaCategory, setMediaCategory] = useState<MediaCategory>('all');
   const [copied, setCopied] = useState(false);
   const [starred, setStarred] = useState<Array<{ id: number; body: string; senderName: string; createdAt: string }>>([]);
 
   const onlineSet = new Set(onlineUserIds);
   const isOwner = !room.isDirect && !room.isSelfChat && room.createdById === currentUserId;
   const mediaItems = messages.filter((m) => Boolean(m.attachment));
+  const mediaCounts = {
+    all: mediaItems.length,
+    image: mediaItems.filter((m) => classifyAttachmentCategory(m.attachment!) === 'image').length,
+    video: mediaItems.filter((m) => classifyAttachmentCategory(m.attachment!) === 'video').length,
+    audio: mediaItems.filter((m) => classifyAttachmentCategory(m.attachment!) === 'audio').length,
+    file: mediaItems.filter((m) => classifyAttachmentCategory(m.attachment!) === 'file').length,
+  };
+  const filteredMediaItems =
+    mediaCategory === 'all'
+      ? mediaItems
+      : mediaItems.filter((m) => classifyAttachmentCategory(m.attachment!) === mediaCategory);
 
   useEffect(() => {
     if (tab !== 'starred') return;
@@ -347,20 +363,75 @@ export function RoomInfoDrawer({
               Belum ada media atau file di ruang ini.
             </div>
           ) : (
-            <div className="space-y-2">
-              {mediaItems.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onJumpToMessage(m.id)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <div className="truncate text-xs font-medium text-slate-900 dark:text-white">{m.attachment!.name}</div>
-                  <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                    {formatFileSize(m.attachment!.size)} · {formatMessageTime(m.createdAt)}
-                  </div>
-                </button>
-              ))}
+            <div className="space-y-3">
+              {/* Category filter pills */}
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar ios-momentum-scroll pb-0.5">
+                {(
+                  [
+                    { key: 'all', label: 'Semua', count: mediaCounts.all },
+                    { key: 'image', label: 'Foto', count: mediaCounts.image },
+                    { key: 'video', label: 'Video', count: mediaCounts.video },
+                    { key: 'audio', label: 'Suara', count: mediaCounts.audio },
+                    { key: 'file', label: 'File', count: mediaCounts.file },
+                  ] as const
+                ).map((cat) => {
+                  const active = mediaCategory === cat.key;
+                  if (cat.key !== 'all' && cat.count === 0) return null;
+                  return (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      onClick={() => setMediaCategory(cat.key)}
+                      className={`inline-flex items-center gap-1 shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium transition-all active:scale-95 cursor-pointer ${
+                        active
+                          ? 'ios-accent-bg text-white shadow-xs'
+                          : 'bg-black/[0.06] dark:bg-white/[0.1] text-[#3C3C43] dark:text-[#EBEBF5]'
+                      }`}
+                    >
+                      <span>{cat.label}</span>
+                      <span className={`font-mono text-[10px] tabular-nums ${active ? 'text-white/80' : 'text-[#8E8E93]'}`}>
+                        {cat.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2">
+                {filteredMediaItems.map((m) => {
+                  const kind = classifyAttachmentCategory(m.attachment!);
+                  const KindIcon =
+                    kind === 'image' ? ImageIcon : kind === 'video' ? Film : kind === 'audio' ? Mic : FileText;
+                  const kindBadge =
+                    kind === 'image'
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : kind === 'video'
+                        ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                        : kind === 'audio'
+                          ? 'bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                          : 'bg-amber-500/12 text-amber-700 dark:text-amber-300';
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => onJumpToMessage(m.id)}
+                      className="w-full flex items-center gap-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/80 dark:bg-[#1C1C1E]/80 p-2.5 text-left hover:bg-slate-50 dark:hover:bg-slate-800 active:scale-[0.99] transition-all cursor-pointer"
+                    >
+                      <span className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${kindBadge}`}>
+                        <KindIcon className="h-4 w-4" aria-hidden="true" />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-slate-900 dark:text-white">
+                          {m.attachment!.name}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono tabular-nums mt-0.5">
+                          {formatFileSize(m.attachment!.size)} · {formatMessageTime(m.createdAt)}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )
         ) : starred.length === 0 ? (

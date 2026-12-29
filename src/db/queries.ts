@@ -50,18 +50,23 @@ export async function upsertUser(params: {
   uid: string;
   email?: string | null;
   phoneNumber?: string | null;
+  username?: string | null;
   displayName: string;
   avatarUrl?: string | null;
-  authProvider: 'google' | 'phone';
+  authProvider: 'google' | 'phone' | 'instagram';
 }): Promise<UserRow> {
   try {
     const cleanName = params.displayName.trim().slice(0, 80) || 'Pengguna';
+    const cleanUsername = params.username
+      ? params.username.trim().replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 40) || null
+      : null;
     const [row] = await db
       .insert(users)
       .values({
         uid: params.uid,
         email: params.email ?? null,
         phoneNumber: params.phoneNumber ?? null,
+        username: cleanUsername,
         displayName: cleanName,
         avatarUrl: params.avatarUrl ?? null,
         authProvider: params.authProvider,
@@ -72,6 +77,7 @@ export async function upsertUser(params: {
         set: {
           ...(params.email ? { email: params.email } : {}),
           ...(params.phoneNumber ? { phoneNumber: params.phoneNumber } : {}),
+          ...(cleanUsername ? { username: cleanUsername } : {}),
           ...(params.avatarUrl ? { avatarUrl: params.avatarUrl } : {}),
           lastSeenAt: new Date(),
         },

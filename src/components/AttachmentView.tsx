@@ -16,7 +16,22 @@ export function AttachmentView({ attachment, isMine }: AttachmentViewProps) {
   const [loading, setLoading] = useState(attachment.isImage || isVideo);
   const [downloading, setDownloading] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!previewOpen) {
+      setZoomed(false);
+      return;
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPreviewOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewOpen]);
 
   useEffect(() => {
     if (!attachment.isImage && !isVideo) return;
@@ -147,11 +162,17 @@ export function AttachmentView({ attachment, isMine }: AttachmentViewProps) {
                   </button>
                 </div>
               </div>
-              <img
-                src={blobUrl}
-                alt={attachment.name}
-                className="max-h-[82vh] max-w-[92vw] rounded-lg object-contain shadow-2xl"
-              />
+              <div className="overflow-auto max-h-[82vh] max-w-[92vw] rounded-lg">
+                <img
+                  src={blobUrl}
+                  alt={attachment.name}
+                  onClick={() => setZoomed((z) => !z)}
+                  title={zoomed ? 'Perkecil gambar' : 'Perbesar gambar'}
+                  className={`rounded-lg object-contain shadow-2xl transition-transform duration-200 ease-out ${
+                    zoomed ? 'max-h-none max-w-none scale-150 origin-center cursor-zoom-out' : 'max-h-[82vh] max-w-[92vw] cursor-zoom-in'
+                  }`}
+                />
+              </div>
             </div>
           </div>
         )}

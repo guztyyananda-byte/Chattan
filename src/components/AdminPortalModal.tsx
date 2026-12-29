@@ -17,22 +17,31 @@ import {
   Search,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import { getActiveAuthToken, signInWithGoogle } from '../lib/firebase';
 import { useLanguage } from '../contexts/LanguageContext';
 import {
   filterAdminUsers,
   formatAdminLastSeen,
+  type AdminAnalyticsDTO,
+  type AdminAnalyticsRangeDays,
   type AdminOverviewStats,
-  type AdminStatusDTO,
   type AdminUserDTO,
   type AdminUserDetailDTO,
   type AdminUserFilter,
   type AdminUserRole,
 } from '../utils/adminLogic';
+import { AdminAnalyticsSection } from './AdminAnalyticsSection';
+import { AdminLiveSection } from './AdminLiveSection';
+import { AdminReportsSection } from './AdminReportsSection';
+import { AdminSecuritySection } from './AdminSecuritySection';
+import { AdminSupportSection } from './AdminSupportSection';
 import { Avatar } from './Avatar';
+import { validateNewAdminPin } from '../utils/adminPin';
 
 interface AdminPortalModalProps {
   open: boolean;
@@ -55,20 +64,33 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
   // Admin session token held strictly in React JS memory (never stored in localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminUsername, setAdminUsername] = useState<string>('admin');
-  const [status, setStatus] = useState<AdminStatusDTO | null>(null);
-  const [statusLoading, setStatusLoading] = useState(false);
 
-  // Auth form state
-  const [formUsername, setFormUsername] = useState('admin');
-  const [formPassword, setFormPassword] = useState('');
-  const [formConfirm, setFormConfirm] = useState('');
-  const [showPin, setShowPin] = useState(false);
+  // Auth screen state (PIN default + optional Google Admin SSO)
+  const [authMode, setAuthMode] = useState<'pin' | 'sso'>('pin');
+  const [pinStatus, setPinStatus] = useState<{
+    configured: boolean;
+    needsSetup: boolean;
+    envOverride: boolean;
+    updatedAt: string | null;
+  } | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinConfirmInput, setPinConfirmInput] = useState('');
+  const [showPinInput, setShowPinInput] = useState(false);
+
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [shakeKey, setShakeKey] = useState(0);
+  const [unlocking, setUnlocking] = useState(false);
+  const [hasSignedInAccount, setHasSignedInAccount] = useState(false);
+  const [checkingAccount, setCheckingAccount] = useState(false);
+  const unlockTimerRef = useRef<number | null>(null);
 
   // Dashboard state
   const [stats, setStats] = useState<AdminOverviewStats>(EMPTY_STATS);
   const [users, setUsers] = useState<AdminUserDTO[]>([]);
+  const [analytics, setAnalytics] = useState<AdminAnalyticsDTO | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsRange, setAnalyticsRange] = useState<AdminAnalyticsRangeDays>(7);
   const [loadingList, setLoadingList] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -97,16 +119,6 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
   const [fVerified, setFVerified] = useState(false);
   const [fSuspended, setFSuspended] = useState(false);
 
-  // Change PIN modal state
-  const [changePinOpen, setChangePinOpen] = useState(false);
-  const [currentPinInput, setCurrentPinInput] = useState('');
-  const [newPinInput, setNewPinInput] = useState('');
-  const [confirmNewPinInput, setConfirmNewPinInput] = useState('');
-  const [showCurrentPin, setShowCurrentPin] = useState(false);
-  const [showNewPin, setShowNewPin] = useState(false);
-  const [pinSaving, setPinSaving] = useState(false);
-  const [pinError, setPinError] = useState<string | null>(null);
-
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -116,27 +128,9 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
     };
   }, []);
-
-  const loadStatus = useCallback(async () => {
-    setStatusLoading(true);
-    setAuthError(null);
-    try {
-      const res = await fetch('/api/admin/status');
-      const data = (await res.json()) as AdminStatusDTO & { error?: string };
-      if (!res.ok) {
-        setAuthError(data.error || (isEn ? 'Failed to check admin status.' : 'Gagal memeriksa status admin.'));
-        return;
-      }
-      setStatus(data);
-      if (data.usernameHint) setFormUsername(data.usernameHint);
-    } catch {
-      setAuthError(isEn ? 'Could not reach server.' : 'Tidak dapat terhubung ke server.');
-    } finally {
-      setStatusLoading(false);
-    }
-  }, [isEn]);
 
   const loadOverview = useCallback(
     async (token: string, silent = false) => {
@@ -179,85 +173,244 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
     [isEn, showToast],
   );
 
-  // Load status when modal opens
+  const loadAnalytics = useCallback(
+    async (token: string, days: AdminAnalyticsRangeDays, silent = false) => {
+      if (!silent) setAnalyticsLoading(true);
+      try {
+        const res = await fetch(`/api/admin/analytics?days=${days}&lang=${language}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as AdminAnalyticsDTO;
+        setAnalytics(data);
+      } catch {
+        // Ignore transient analytics fetch error on background tick
+      } finally {
+        setAnalyticsLoading(false);
+      }
+    },
+    [language],
+  );
+
+  // Check PIN status and whether an account session already exists when modal opens
   useEffect(() => {
     if (!open) return;
+    let active = true;
+    setAuthError(null);
     if (!adminToken) {
-      void loadStatus();
+      setCheckingAccount(true);
+      const loadStatus = fetch('/api/admin/pin/status')
+        .then(async (res) => {
+          if (!res.ok) return null;
+          return (await res.json()) as {
+            configured: boolean;
+            needsSetup: boolean;
+            envOverride: boolean;
+            updatedAt: string | null;
+          };
+        })
+        .catch(() => null);
+      const loadAuth = getActiveAuthToken().catch(() => null);
+
+      void Promise.all([loadStatus, loadAuth])
+        .then(([statusData, tok]) => {
+          if (!active) return;
+          if (statusData) setPinStatus(statusData);
+          setHasSignedInAccount(Boolean(tok));
+        })
+        .finally(() => {
+          if (active) setCheckingAccount(false);
+        });
     } else {
       void loadOverview(adminToken);
+      void loadAnalytics(adminToken, analyticsRange);
     }
-  }, [open, adminToken, loadStatus, loadOverview]);
+    return () => {
+      active = false;
+    };
+  }, [open, adminToken, analyticsRange, loadOverview, loadAnalytics]);
 
-  // Live auto-refresh every 6s while dashboard is open so online status stays real-time
+  // Live auto-refresh every 6s while dashboard is open so online status & analytics stay real-time
   useEffect(() => {
     if (!open || !adminToken) return;
     const id = window.setInterval(() => {
       void loadOverview(adminToken, true);
+      void loadAnalytics(adminToken, analyticsRange, true);
     }, 6000);
     return () => window.clearInterval(id);
-  }, [open, adminToken, loadOverview]);
+  }, [open, adminToken, analyticsRange, loadOverview, loadAnalytics]);
 
-  const handleAuthSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const completeAnimatedUnlock = (nextToken: string, nextUsername: string, toastText: string) => {
+    setUnlocking(true);
     setAuthError(null);
-    const isSetup = status && !status.configured;
+    if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
+    unlockTimerRef.current = window.setTimeout(() => {
+      setAdminToken(nextToken);
+      setAdminUsername(nextUsername);
+      setUnlocking(false);
+      showToast(toastText);
+    }, 650);
+  };
 
-    const cleanPin = formPassword.trim();
-    if (cleanPin.length < (isSetup ? 6 : 1)) {
-      setAuthError(
-        isSetup
-          ? isEn
-            ? 'Admin PIN must be at least 6 digits.'
-            : 'Kode PIN admin minimal 6 digit.'
-          : isEn
-            ? 'Please enter the admin PIN.'
-            : 'Masukkan kode PIN admin.',
+  const exchangeAdminSso = async (bearerToken: string) => {
+    const res = await fetch('/api/admin/sso-login', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+      },
+    });
+    const data = (await res.json().catch(() => null)) as {
+      token?: string;
+      admin?: { username: string; source: 'sso' };
+      error?: string;
+    } | null;
+    if (!res.ok || !data?.token) {
+      throw new Error(
+        data?.error ||
+          (isEn
+            ? 'This account does not have Admin access.'
+            : 'Akun ini belum memiliki izin Admin.'),
       );
+    }
+    return {
+      token: data.token,
+      username: data.admin?.username || 'admin',
+    };
+  };
+
+  const handleAdminPinSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (unlocking || authBusy) return;
+    setAuthError(null);
+
+    const isSetup = Boolean(pinStatus?.needsSetup && !pinStatus?.envOverride);
+    if (isSetup) {
+      const checked = validateNewAdminPin(pinInput, pinConfirmInput, isEn);
+      if (!checked.ok) {
+        setShakeKey((k) => k + 1);
+        setAuthError(checked.error);
+        return;
+      }
+      setAuthBusy(true);
+      try {
+        const res = await fetch('/api/admin/pin/setup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: checked.pin, confirmPin: pinConfirmInput.trim() }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          token?: string;
+          admin?: { username: string };
+          error?: string;
+        } | null;
+        if (!res.ok || !data?.token) {
+          setShakeKey((k) => k + 1);
+          setAuthError(data?.error || (isEn ? 'Failed to set initial PIN.' : 'Gagal menyimpan PIN pertama.'));
+          return;
+        }
+        setPinInput('');
+        setPinConfirmInput('');
+        setPinStatus({ configured: true, needsSetup: false, envOverride: false, updatedAt: new Date().toISOString() });
+        completeAnimatedUnlock(
+          data.token,
+          data.admin?.username || 'admin',
+          isEn ? 'Initial Admin PIN saved securely!' : 'PIN Admin pertama berhasil dibuat & diamankan!',
+        );
+      } catch {
+        setShakeKey((k) => k + 1);
+        setAuthError(isEn ? 'Connection error.' : 'Gagal terhubung ke server.');
+      } finally {
+        setAuthBusy(false);
+      }
       return;
     }
-    if (isSetup && cleanPin !== formConfirm.trim()) {
-      setAuthError(isEn ? 'PIN confirmation does not match.' : 'Konfirmasi kode PIN tidak cocok.');
+
+    const cleanPin = pinInput.trim();
+    if (!cleanPin) {
+      setShakeKey((k) => k + 1);
+      setAuthError(isEn ? 'Enter your Admin PIN.' : 'Masukkan PIN Admin Anda.');
       return;
     }
 
     setAuthBusy(true);
     try {
-      const endpoint = isSetup ? '/api/admin/setup' : '/api/admin/login';
-      const res = await fetch(endpoint, {
+      const res = await fetch('/api/admin/pin-login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          isSetup
-            ? { username: formUsername.trim() || 'admin', pin: cleanPin }
-            : { pin: cleanPin },
-        ),
+        body: JSON.stringify({ pin: cleanPin }),
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => null)) as {
         token?: string;
         admin?: { username: string };
+        needsSetup?: boolean;
         error?: string;
-      };
-      if (!res.ok || !data.token) {
-        setAuthError(data.error || (isEn ? 'Wrong admin PIN.' : 'Kode PIN admin salah.'));
+      } | null;
+
+      if (data?.needsSetup) {
+        setPinStatus({ configured: false, needsSetup: true, envOverride: false, updatedAt: null });
+      }
+
+      if (!res.ok || !data?.token) {
+        setShakeKey((k) => k + 1);
+        setAuthError(data?.error || (isEn ? 'Invalid Admin PIN.' : 'PIN Admin salah.'));
         return;
       }
-      setAdminToken(data.token);
-      setAdminUsername(data.admin?.username || formUsername.trim() || 'admin');
-      setFormPassword('');
-      setFormConfirm('');
-      setShowPin(false);
-      showToast(
-        isSetup
-          ? isEn
-            ? 'Admin PIN saved & unlocked.'
-            : 'PIN admin disimpan & terbuka.'
-          : isEn
-            ? 'Admin Panel unlocked.'
-            : 'Panel Admin berhasil dibuka.',
+
+      setPinInput('');
+      completeAnimatedUnlock(
+        data.token,
+        data.admin?.username || 'admin',
+        isEn ? 'Admin Panel unlocked!' : 'Panel Admin berhasil dibuka!',
       );
     } catch {
-      setAuthError(isEn ? 'Could not reach server.' : 'Tidak dapat terhubung ke server.');
+      setShakeKey((k) => k + 1);
+      setAuthError(isEn ? 'Connection error.' : 'Gagal terhubung ke server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminSsoUnlock = async (forceGooglePopup = false) => {
+    if (unlocking || authBusy) return;
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      let bearer = forceGooglePopup ? null : await getActiveAuthToken();
+      if (!bearer) {
+        const cred = await signInWithGoogle();
+        bearer = await cred.user.getIdToken();
+        setHasSignedInAccount(true);
+      }
+
+      const sso = await exchangeAdminSso(bearer);
+      completeAnimatedUnlock(
+        sso.token,
+        sso.username,
+        isEn ? 'Admin Panel unlocked!' : 'Panel Admin berhasil dibuka!',
+      );
+    } catch (err: unknown) {
+      setShakeKey((k) => k + 1);
+      const code =
+        typeof err === 'object' && err && 'code' in err
+          ? String((err as { code: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthError(isEn ? 'Google sign-in popup closed.' : 'Jendela login Google ditutup.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          isEn
+            ? 'Popup blocked by browser. Please allow popups.'
+            : 'Popup diblokir browser. Izinkan popup untuk situs ini.',
+        );
+      } else {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : isEn
+              ? 'Failed to unlock Admin Panel.'
+              : 'Gagal membuka Panel Admin.',
+        );
+      }
     } finally {
       setAuthBusy(false);
     }
@@ -408,95 +561,6 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
     }
   };
 
-  const openChangePinModal = () => {
-    setCurrentPinInput('');
-    setNewPinInput('');
-    setConfirmNewPinInput('');
-    setShowCurrentPin(false);
-    setShowNewPin(false);
-    setPinError(null);
-    setChangePinOpen(true);
-  };
-
-  const handleChangePinSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!adminToken) return;
-    setPinError(null);
-
-    const cur = currentPinInput.trim();
-    const next = newPinInput.trim();
-    const conf = confirmNewPinInput.trim();
-
-    if (!cur) {
-      setPinError(isEn ? 'Enter your current PIN.' : 'Masukkan kode PIN saat ini.');
-      return;
-    }
-    if (next.length < 6 || next.length > 256) {
-      setPinError(
-        isEn
-          ? 'New PIN must be between 6 and 256 characters.'
-          : 'PIN baru harus terdiri dari 6 hingga 256 karakter.',
-      );
-      return;
-    }
-    if (next !== conf) {
-      setPinError(isEn ? 'New PIN confirmation does not match.' : 'Konfirmasi PIN baru tidak cocok.');
-      return;
-    }
-    if (cur === next) {
-      setPinError(
-        isEn
-          ? 'New PIN must be different from the current PIN.'
-          : 'PIN baru harus berbeda dari PIN saat ini.',
-      );
-      return;
-    }
-
-    setPinSaving(true);
-    try {
-      const res = await fetch('/api/admin/change-pin', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
-        body: JSON.stringify({
-          currentPin: cur,
-          newPin: next,
-          confirmPin: conf,
-        }),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        token?: string;
-        admin?: { username: string; source: 'db' };
-        error?: string;
-      };
-      if (!res.ok) {
-        setPinError(data.error || (isEn ? 'Failed to change admin PIN.' : 'Gagal mengganti PIN admin.'));
-        return;
-      }
-      if (data.token) {
-        setAdminToken(data.token);
-      }
-      if (data.admin?.username) {
-        setAdminUsername(data.admin.username);
-      }
-      setStatus((prev) =>
-        prev ? { ...prev, configured: true, source: 'db' } : { configured: true, source: 'db', usernameHint: 'admin' },
-      );
-      setChangePinOpen(false);
-      setCurrentPinInput('');
-      setNewPinInput('');
-      setConfirmNewPinInput('');
-      showToast(isEn ? 'Admin PIN updated successfully.' : 'PIN admin berhasil diperbarui.');
-    } catch {
-      setPinError(isEn ? 'Connection error. Try again.' : 'Gagal terhubung ke server. Coba lagi.');
-    } finally {
-      setPinSaving(false);
-    }
-  };
-
   const filteredUsers = useMemo(
     () => filterAdminUsers(users, searchQuery, filter),
     [users, searchQuery, filter],
@@ -549,22 +613,15 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
               <>
                 <button
                   type="button"
-                  onClick={() => void loadOverview(adminToken, true)}
+                  onClick={() => {
+                    void loadOverview(adminToken, true);
+                    void loadAnalytics(adminToken, analyticsRange, true);
+                  }}
                   title={isEn ? 'Refresh' : 'Segarkan'}
                   aria-label={isEn ? 'Refresh users' : 'Segarkan daftar pengguna'}
                   className="inline-flex h-8 w-8 sm:h-9 sm:w-9 items-center justify-center rounded-full bg-black/[0.05] dark:bg-white/[0.08] text-black dark:text-white hover:bg-black/[0.1] dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${refreshing ? 'animate-spin' : ''}`} />
-                </button>
-                <button
-                  type="button"
-                  onClick={openChangePinModal}
-                  title={isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
-                  aria-label={isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
-                  className="inline-flex h-8 w-8 sm:h-9 sm:w-auto items-center justify-center gap-1.5 rounded-full bg-black/[0.05] dark:bg-white/[0.08] sm:px-3 text-[12.5px] font-semibold text-black dark:text-white hover:bg-black/[0.1] dark:hover:bg-white/[0.14] active:scale-95 transition-all cursor-pointer"
-                >
-                  <KeyRound className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">{isEn ? 'PIN' : 'Ganti PIN'}</span>
                 </button>
                 <button
                   type="button"
@@ -581,7 +638,7 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                     setAdminToken(null);
                     setUsers([]);
                     setStats(EMPTY_STATS);
-                    void loadStatus();
+                    setAuthError(null);
                   }}
                   title={isEn ? 'Lock' : 'Keluar'}
                   aria-label={isEn ? 'Lock admin panel' : 'Keluar panel admin'}
@@ -605,117 +662,303 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
 
         {/* Body */}
         {!adminToken ? (
-          <div className="flex-1 overflow-y-auto flex items-center justify-center p-5">
-            <div className="w-full max-w-md ios-grouped-card p-6 sm:p-8 shadow-sm">
-              {statusLoading ? (
+          <div className="relative flex-1 overflow-y-auto flex items-center justify-center p-5">
+            {/* Soft drifting ambient aurora orbs */}
+            <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
+              <div className="animate-admin-orb absolute -top-20 -left-16 h-64 w-64 rounded-full bg-[#007AFF]/20 dark:bg-[#0A84FF]/22 blur-3xl" />
+              <div className="animate-admin-orb-alt absolute -bottom-24 -right-12 h-72 w-72 rounded-full bg-violet-500/18 dark:bg-indigo-500/20 blur-3xl" />
+              <div className="animate-admin-orb absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-52 w-52 rounded-full bg-emerald-400/12 dark:bg-emerald-500/10 blur-3xl" />
+            </div>
+
+            <div className="relative z-10 w-full max-w-md animate-admin-card-in">
+              <div
+                key={shakeKey > 0 ? `shake-${shakeKey}` : 'lock-card'}
+                className={`w-full rounded-[24px] bg-white/85 dark:bg-[#1C1C1E]/85 backdrop-blur-2xl border p-6 sm:p-8 shadow-[0_20px_60px_-20px_rgba(0,0,0,0.22)] transition-colors ${
+                  unlocking
+                    ? 'border-emerald-400/60 dark:border-emerald-400/50 animate-admin-unlock-pop'
+                    : authError
+                      ? 'border-red-400/60 dark:border-red-500/50 animate-admin-shake'
+                      : 'border-white/70 dark:border-white/[0.12]'
+                }`}
+              >
+              {checkingAccount ? (
                 <div className="py-12 flex flex-col items-center gap-3 text-[#6D6D72] dark:text-[#AEAEB2]">
                   <Loader2 className="h-6 w-6 animate-spin ios-accent-text" />
-                  <span className="text-sm">{isEn ? 'Checking admin setup...' : 'Memeriksa akses admin...'}</span>
+                  <span className="text-sm">{isEn ? 'Checking admin access...' : 'Memeriksa akses admin...'}</span>
                 </div>
               ) : (
                 <>
-                  <div className="flex flex-col items-center text-center mb-6">
-                    <span className="inline-flex h-13 w-13 items-center justify-center rounded-[16px] ios-accent-bg text-white shadow-sm mb-3">
-                      {status?.configured ? <Lock className="h-6 w-6" /> : <KeyRound className="h-6 w-6" />}
+                  <div className="flex flex-col items-center text-center mb-5">
+                    {/* Animated badge with expanding halo ring & sparkle burst on unlock */}
+                    <div className="relative mb-4 flex items-center justify-center">
+                      {!unlocking ? (
+                        <>
+                          <span
+                            className="animate-admin-ring-pulse absolute h-16 w-16 rounded-[20px] border-2 border-[#007AFF]/50 dark:border-[#0A84FF]/55"
+                            aria-hidden="true"
+                          />
+                          <span className="animate-admin-shield-float relative inline-flex h-15 w-15 items-center justify-center rounded-[19px] bg-gradient-to-br from-emerald-500 via-teal-500 to-sky-600 text-white shadow-[0_12px_28px_-8px_rgba(13,148,136,0.65)]">
+                            <ShieldCheck className="h-7.5 w-7.5" />
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          {/* 8 radial sparkle dots bursting outward */}
+                          {['bg-emerald-400', 'bg-[#007AFF]', 'bg-amber-400', 'bg-violet-400', 'bg-emerald-300', 'bg-sky-400', 'bg-pink-400', 'bg-teal-400'].map(
+                            (color, idx) => (
+                              <span
+                                key={idx}
+                                aria-hidden="true"
+                                className={`pointer-events-none absolute h-2.5 w-2.5 ${
+                                  idx === 0
+                                    ? 'rotate-0'
+                                    : idx === 1
+                                      ? 'rotate-45'
+                                      : idx === 2
+                                        ? 'rotate-90'
+                                        : idx === 3
+                                          ? 'rotate-[135deg]'
+                                          : idx === 4
+                                            ? 'rotate-180'
+                                            : idx === 5
+                                              ? 'rotate-[225deg]'
+                                              : idx === 6
+                                                ? 'rotate-[270deg]'
+                                                : 'rotate-[315deg]'
+                                }`}
+                              >
+                                <span
+                                  className={`animate-admin-sparkle block h-2.5 w-2.5 rounded-full ${color} shadow-sm`}
+                                />
+                              </span>
+                            ),
+                          )}
+                          <span className="animate-admin-unlock-pop relative inline-flex h-15 w-15 items-center justify-center rounded-[19px] bg-gradient-to-br from-emerald-400 to-emerald-600 text-white shadow-[0_14px_30px_-8px_rgba(52,199,89,0.75)]">
+                            <BadgeCheck className="h-8 w-8" />
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <span className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-[#007AFF]/12 to-violet-500/12 dark:from-[#0A84FF]/22 dark:to-violet-500/22 border border-[#007AFF]/15 dark:border-[#0A84FF]/25 px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.06em] text-[#007AFF] dark:text-[#60A5FA] mb-2.5">
+                      <Sparkles className="h-3 w-3" />
+                      {unlocking
+                        ? isEn
+                          ? 'Verified'
+                          : 'Terverifikasi'
+                        : isEn
+                          ? 'Admin Account'
+                          : 'Akun Admin'}
                     </span>
-                    <h3 className="text-xl font-bold tracking-tight text-black dark:text-white">
-                      {status?.configured
+
+                    <h3 className="text-[20px] sm:text-[21px] font-extrabold tracking-tight text-black dark:text-white leading-snug">
+                      {unlocking
                         ? isEn
-                          ? 'Admin PIN Lock'
-                          : 'Kunci PIN Admin'
-                        : isEn
-                          ? 'Create Admin PIN'
-                          : 'Atur PIN Admin Pertama'}
+                          ? 'Access Granted!'
+                          : 'Akses Terbuka!'
+                        : authMode === 'pin' && pinStatus?.needsSetup
+                          ? isEn
+                            ? 'Set Initial Admin PIN'
+                            : 'Buat PIN Admin Pertama'
+                          : isEn
+                            ? 'Open Admin Panel'
+                            : 'Buka Panel Admin'}
                     </h3>
-                    <p className="mt-1 text-xs text-[#6D6D72] dark:text-[#AEAEB2] max-w-xs">
-                      {status?.configured
+                    <p className="mt-1.5 text-[12px] text-[#6D6D72] dark:text-[#AEAEB2] max-w-xs leading-relaxed">
+                      {unlocking
                         ? isEn
-                          ? 'Enter the secret admin PIN to unlock user management.'
-                          : 'Masukkan kode PIN rahasia admin untuk mengelola akun & status online.'
-                        : isEn
-                          ? 'One-time setup. Your PIN is securely hashed on the server.'
-                          : 'Pengaturan satu kali. Kode PIN dienkripsi aman di server.'}
+                          ? 'Opening Admin Panel & live analytics...'
+                          : 'Membuka Panel Admin & grafik analitik...'
+                        : authMode === 'pin'
+                          ? pinStatus?.needsSetup
+                            ? isEn
+                              ? 'Create a 6–12 digit PIN encrypted with scrypt and stored in PostgreSQL.'
+                              : 'Buat PIN 6–12 digit yang dienkripsi scrypt dan disimpan di PostgreSQL.'
+                            : pinStatus?.envOverride
+                              ? isEn
+                                ? 'Enter your Admin passcode verified securely on the server.'
+                                : 'Masukkan passcode Admin yang diverifikasi aman di server.'
+                              : isEn
+                                ? 'Enter your Admin PIN verified securely via PostgreSQL scrypt.'
+                                : 'Masukkan PIN Admin yang diverifikasi aman dengan scrypt PostgreSQL.'
+                          : isEn
+                            ? 'Sign in with your verified owner Google account (also lets you reset a forgotten PIN).'
+                            : 'Masuk dengan akun Google pemilik terverifikasi (juga bisa mereset PIN yang lupa).'}
                     </p>
                   </div>
 
-                  {authError && (
-                    <div className="mb-4 rounded-[12px] bg-red-500/10 border border-red-500/20 px-3.5 py-2.5 text-xs font-medium text-red-700 dark:text-red-300 text-center">
-                      {authError}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleAuthSubmit} className="space-y-4">
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label
-                          htmlFor="admin-pin-input"
-                          className="text-xs font-semibold text-[#6D6D72] dark:text-[#AEAEB2]"
-                        >
-                          {isEn ? 'Admin PIN Code' : 'Kode PIN Admin'}
-                        </label>
-                        <span className="rounded-full bg-black/[0.06] dark:bg-white/[0.1] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2] tabular-nums">
-                          {formPassword.replace(/\s+/g, '').length} digit
-                        </span>
-                      </div>
-                      <div className="relative">
-                        <input
-                          id="admin-pin-input"
-                          type={showPin ? 'text' : 'password'}
-                          inputMode="numeric"
-                          value={formPassword}
-                          onChange={(e) => {
-                            setFormPassword(e.target.value.replace(/\s+/g, ''));
-                            if (authError) setAuthError(null);
-                          }}
-                          placeholder={isEn ? 'Paste or type admin PIN...' : 'Tempel atau ketik kode PIN admin...'}
-                          autoComplete={status?.configured ? 'current-password' : 'new-password'}
-                          className="w-full h-12 rounded-[13px] bg-[#E5E5EA]/70 dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.1] pl-3.5 pr-11 text-sm font-mono tracking-wider text-black dark:text-white outline-none focus:ring-2 focus:ring-[var(--ios-accent)]/40"
-                        />
+                  {!unlocking && (
+                    <div className="space-y-3">
+                      {/* Segmented mode switcher: PIN vs Google */}
+                      <div className="grid grid-cols-2 gap-1 rounded-[12px] bg-[#767680]/12 dark:bg-[#2C2C2E] p-1">
                         <button
                           type="button"
-                          onClick={() => setShowPin((prev) => !prev)}
-                          aria-label={showPin ? (isEn ? 'Hide PIN' : 'Sembunyikan PIN') : isEn ? 'Show PIN' : 'Tampilkan PIN'}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex h-8 w-8 items-center justify-center rounded-full text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
+                          onClick={() => {
+                            setAuthMode('pin');
+                            setAuthError(null);
+                          }}
+                          className={`h-8 rounded-[9px] text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                            authMode === 'pin'
+                              ? 'bg-white dark:bg-[#636366] text-black dark:text-white shadow-xs'
+                              : 'text-[#6D6D72] dark:text-[#AEAEB2]'
+                          }`}
                         >
-                          {showPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                          <KeyRound className="h-3.5 w-3.5" />
+                          {isEn ? 'Admin PIN' : 'PIN Admin'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('sso');
+                            setAuthError(null);
+                          }}
+                          className={`h-8 rounded-[9px] text-[12px] font-semibold inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                            authMode === 'sso'
+                              ? 'bg-white dark:bg-[#636366] text-black dark:text-white shadow-xs'
+                              : 'text-[#6D6D72] dark:text-[#AEAEB2]'
+                          }`}
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          {isEn ? 'Google Admin' : 'Google Admin'}
                         </button>
                       </div>
+
+                      {authError && (
+                        <div className="rounded-[12px] bg-red-500/10 border border-red-500/25 px-3.5 py-2.5 text-[12px] font-semibold text-red-700 dark:text-red-300 text-center">
+                          {authError}
+                        </div>
+                      )}
+
+                      {authMode === 'pin' ? (
+                        <form onSubmit={(e) => void handleAdminPinSubmit(e)} className="space-y-2.5">
+                          <div className="relative">
+                            <input
+                              type={showPinInput ? 'text' : 'password'}
+                              inputMode="numeric"
+                              autoComplete={pinStatus?.needsSetup ? 'new-password' : 'current-password'}
+                              disabled={authBusy}
+                              value={pinInput}
+                              onChange={(e) =>
+                                setPinInput(
+                                  pinStatus?.needsSetup
+                                    ? e.target.value.replace(/\D+/g, '').slice(0, 12)
+                                    : e.target.value.slice(0, 64),
+                                )
+                              }
+                              placeholder={
+                                pinStatus?.needsSetup
+                                  ? isEn
+                                    ? 'New PIN (6–12 digits)'
+                                    : 'PIN baru (6–12 digit)'
+                                  : isEn
+                                    ? 'Enter Admin PIN'
+                                    : 'Masukkan PIN Admin'
+                              }
+                              className="w-full h-12 rounded-[14px] border border-black/[0.12] dark:border-white/[0.14] bg-white dark:bg-[#2C2C2E] pl-4 pr-11 text-[15px] font-mono tracking-[0.18em] placeholder:font-sans placeholder:tracking-normal placeholder:text-[13.5px] text-black dark:text-white text-center focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-60"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowPinInput((v) => !v)}
+                              aria-label={showPinInput ? 'Hide PIN' : 'Show PIN'}
+                              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
+                            >
+                              {showPinInput ? <EyeOff className="h-4.5 w-4.5" /> : <Eye className="h-4.5 w-4.5" />}
+                            </button>
+                          </div>
+
+                          {pinStatus?.needsSetup && (
+                            <input
+                              type={showPinInput ? 'text' : 'password'}
+                              inputMode="numeric"
+                              autoComplete="new-password"
+                              disabled={authBusy}
+                              value={pinConfirmInput}
+                              onChange={(e) => setPinConfirmInput(e.target.value.replace(/\D+/g, '').slice(0, 12))}
+                              placeholder={isEn ? 'Confirm new PIN' : 'Konfirmasi PIN baru'}
+                              className="w-full h-12 rounded-[14px] border border-black/[0.12] dark:border-white/[0.14] bg-white dark:bg-[#2C2C2E] px-4 text-[15px] font-mono tracking-[0.18em] placeholder:font-sans placeholder:tracking-normal placeholder:text-[13.5px] text-black dark:text-white text-center focus:outline-none focus:ring-2 focus:ring-emerald-500/40 disabled:opacity-60"
+                            />
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={authBusy}
+                            className="w-full h-12 rounded-[14px] bg-gradient-to-r from-emerald-500 via-teal-600 to-sky-600 text-sm font-bold text-white flex items-center justify-center gap-2 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60 shadow-[0_12px_26px_-8px_rgba(13,148,136,0.65)]"
+                          >
+                            {authBusy ? (
+                              <Loader2 className="h-4.5 w-4.5 animate-spin" />
+                            ) : (
+                              <KeyRound className="h-4.5 w-4.5" />
+                            )}
+                            <span>
+                              {authBusy
+                                ? isEn
+                                  ? 'Verifying PIN...'
+                                  : 'Memverifikasi PIN...'
+                                : pinStatus?.needsSetup
+                                  ? isEn
+                                    ? 'Save & Unlock Admin'
+                                    : 'Simpan PIN & Buka Panel'
+                                  : isEn
+                                    ? 'Unlock with PIN'
+                                    : 'Buka dengan PIN'}
+                            </span>
+                          </button>
+
+                          {!pinStatus?.needsSetup && !pinStatus?.envOverride && (
+                            <p className="text-center text-[11px] text-[#8E8E93]">
+                              {isEn
+                                ? 'Forgot PIN? Switch to the Google Admin tab to sign in and reset it.'
+                                : 'Lupa PIN? Pilih tab Google Admin di atas untuk masuk dan mengatur ulang PIN.'}
+                            </p>
+                          )}
+                        </form>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleAdminSsoUnlock(false)}
+                            disabled={authBusy}
+                            className="w-full h-12 rounded-[14px] bg-gradient-to-r from-emerald-500 via-teal-600 to-sky-600 text-sm font-bold text-white flex items-center justify-center gap-2 hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60 shadow-[0_12px_26px_-8px_rgba(13,148,136,0.65)]"
+                          >
+                            {authBusy ? (
+                              <Loader2 className="h-4.5 w-4.5 animate-spin" />
+                            ) : (
+                              <ShieldCheck className="h-4.5 w-4.5" />
+                            )}
+                            <span>
+                              {authBusy
+                                ? isEn
+                                  ? 'Verifying account...'
+                                  : 'Memverifikasi akun...'
+                                : hasSignedInAccount
+                                  ? isEn
+                                    ? 'Open Admin Panel'
+                                    : 'Buka Panel Admin'
+                                  : isEn
+                                    ? 'Sign in with Admin Google'
+                                    : 'Masuk dengan Google Admin'}
+                            </span>
+                          </button>
+
+                          {hasSignedInAccount && (
+                            <button
+                              type="button"
+                              onClick={() => void handleAdminSsoUnlock(true)}
+                              disabled={authBusy}
+                              className="w-full h-11 rounded-[13px] border border-black/[0.1] dark:border-white/[0.14] bg-black/[0.03] dark:bg-white/[0.06] text-[13px] font-semibold text-black dark:text-white flex items-center justify-center gap-2 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
+                            >
+                              <span>
+                                {isEn ? 'Switch Google Account' : 'Ganti Akun Google'}
+                              </span>
+                            </button>
+                          )}
+                        </>
+                      )}
                     </div>
-
-                    {!status?.configured && (
-                      <div>
-                        <label className="block text-xs font-semibold text-[#6D6D72] dark:text-[#AEAEB2] mb-1.5">
-                          {isEn ? 'Confirm PIN' : 'Konfirmasi Kode PIN'}
-                        </label>
-                        <input
-                          type={showPin ? 'text' : 'password'}
-                          inputMode="numeric"
-                          value={formConfirm}
-                          onChange={(e) => setFormConfirm(e.target.value.replace(/\s+/g, ''))}
-                          placeholder={isEn ? 'Re-enter PIN' : 'Ulangi kode PIN'}
-                          autoComplete="new-password"
-                          className="w-full h-12 rounded-[13px] bg-[#E5E5EA]/70 dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.1] px-3.5 text-sm font-mono tracking-wider text-black dark:text-white outline-none focus:ring-2 focus:ring-[var(--ios-accent)]/40"
-                        />
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={authBusy}
-                      className="w-full h-12 rounded-[13px] ios-accent-bg text-sm font-semibold text-white flex items-center justify-center gap-2 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60 shadow-xs"
-                    >
-                      {authBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
-                      {status?.configured
-                        ? isEn
-                          ? 'Unlock Admin Panel'
-                          : 'Buka Panel Admin'
-                        : isEn
-                          ? 'Save PIN & Open'
-                          : 'Simpan PIN & Buka'}
-                    </button>
-                  </form>
+                  )}
                 </>
               )}
+              </div>
             </div>
           </div>
         ) : (
@@ -762,6 +1005,42 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                 </div>
               </div>
             </div>
+
+            {/* Recharts Analytics Section */}
+            <AdminAnalyticsSection
+              analytics={analytics}
+              loading={analyticsLoading}
+              rangeDays={analyticsRange}
+              onRangeChange={(days) => setAnalyticsRange(days)}
+              onlineNow={stats.onlineUsers}
+              language={language}
+            />
+
+            {/* Incoming User Reports from Contact Profiles */}
+            {adminToken && (
+              <>
+                <AdminSecuritySection
+                  token={adminToken}
+                  isEn={isEn}
+                  onNotify={showToast}
+                />
+                <AdminLiveSection
+                  adminToken={adminToken}
+                  isEn={isEn}
+                  onNotify={showToast}
+                />
+                <AdminSupportSection
+                  token={adminToken}
+                  isEn={isEn}
+                  onNotify={showToast}
+                />
+                <AdminReportsSection
+                  token={adminToken}
+                  isEn={isEn}
+                  onNotify={showToast}
+                />
+              </>
+            )}
 
             {/* Search + filter bar */}
             <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
@@ -1354,149 +1633,6 @@ export function AdminPortalModal({ open, onClose }: AdminPortalModalProps) {
                 </button>
               </div>
             </div>
-          </div>
-        )}
-        {/* Change Admin PIN modal */}
-        {changePinOpen && (
-          <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-            <form
-              onSubmit={(e) => void handleChangePinSubmit(e)}
-              className="w-full max-w-sm ios-grouped-card p-5 shadow-2xl space-y-3.5"
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] ios-accent-soft ios-accent-text">
-                    <KeyRound className="h-5 w-5" />
-                  </span>
-                  <div>
-                    <h3 className="text-[15.5px] font-bold text-black dark:text-white">
-                      {isEn ? 'Change Admin PIN' : 'Ganti PIN Admin'}
-                    </h3>
-                    <p className="text-[11.5px] text-[#8E8E93]">
-                      {isEn ? 'Stored securely as a hash in database' : 'Disimpan ter-hash aman di database'}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setChangePinOpen(false)}
-                  aria-label={isEn ? 'Close change PIN dialog' : 'Tutup dialog ganti PIN'}
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] text-[#6D6D72] dark:text-[#AEAEB2] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-
-              {pinError && (
-                <div className="rounded-[10px] bg-red-500/10 border border-red-500/20 px-3 py-2 text-[12px] font-medium text-red-600 dark:text-red-400">
-                  {pinError}
-                </div>
-              )}
-
-              <div className="space-y-1">
-                <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
-                  {isEn ? 'Current PIN' : 'PIN Saat Ini'}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showCurrentPin ? 'text' : 'password'}
-                    value={currentPinInput}
-                    onChange={(e) => setCurrentPinInput(e.target.value)}
-                    placeholder={isEn ? 'Enter current PIN' : 'Masukkan PIN saat ini'}
-                    autoComplete="current-password"
-                    className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] pl-3 pr-10 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCurrentPin((v) => !v)}
-                    aria-label={showCurrentPin ? 'Hide PIN' : 'Show PIN'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
-                  >
-                    {showCurrentPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
-                    {isEn ? 'New PIN' : 'PIN Baru'}
-                  </label>
-                  <span className="text-[11px] font-medium text-[#8E8E93] tabular-nums">
-                    {newPinInput.trim().length} {isEn ? 'chars' : 'digit'}
-                  </span>
-                </div>
-                <div className="relative">
-                  <input
-                    type={showNewPin ? 'text' : 'password'}
-                    value={newPinInput}
-                    onChange={(e) => setNewPinInput(e.target.value)}
-                    placeholder={isEn ? 'Minimum 6 digits/characters' : 'Minimal 6 digit/karakter'}
-                    autoComplete="new-password"
-                    className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] pl-3 pr-10 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPin((v) => !v)}
-                    aria-label={showNewPin ? 'Hide new PIN' : 'Show new PIN'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#8E8E93] hover:text-black dark:hover:text-white cursor-pointer"
-                  >
-                    {showNewPin ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11.5px] font-semibold text-[#6D6D72] dark:text-[#AEAEB2]">
-                    {isEn ? 'Confirm New PIN' : 'Konfirmasi PIN Baru'}
-                  </label>
-                  {confirmNewPinInput.length > 0 && (
-                    <span
-                      className={`text-[11px] font-semibold ${
-                        newPinInput.trim() === confirmNewPinInput.trim()
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-red-500'
-                      }`}
-                    >
-                      {newPinInput.trim() === confirmNewPinInput.trim()
-                        ? isEn
-                          ? 'Match'
-                          : 'Cocok'
-                        : isEn
-                          ? 'Mismatch'
-                          : 'Belum cocok'}
-                    </span>
-                  )}
-                </div>
-                <input
-                  type={showNewPin ? 'text' : 'password'}
-                  value={confirmNewPinInput}
-                  onChange={(e) => setConfirmNewPinInput(e.target.value)}
-                  placeholder={isEn ? 'Repeat new PIN' : 'Ulangi PIN baru'}
-                  autoComplete="new-password"
-                  className="w-full h-10 rounded-[11px] bg-black/[0.05] dark:bg-white/[0.08] px-3 text-[13.5px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none focus:ring-2 focus:ring-[var(--ios-accent,#007AFF)]/40"
-                />
-              </div>
-
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setChangePinOpen(false)}
-                  className="flex-1 h-10 rounded-[12px] bg-black/[0.06] dark:bg-white/[0.1] text-xs font-semibold text-black dark:text-white cursor-pointer"
-                >
-                  {isEn ? 'Cancel' : 'Batal'}
-                </button>
-                <button
-                  type="submit"
-                  disabled={pinSaving}
-                  className="flex-1 h-10 rounded-[12px] ios-accent-bg text-xs font-semibold text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 shadow-xs"
-                >
-                  {pinSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
-                  {isEn ? 'Save PIN' : 'Simpan PIN'}
-                </button>
-              </div>
-            </form>
           </div>
         )}
       </div>

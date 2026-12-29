@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type PointerE
 import {
   Check,
   Eraser,
+  ExternalLink,
   Eye,
   Globe,
   ImagePlus,
@@ -23,7 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { useLanguage } from '../contexts/LanguageContext';
-import { authFetch } from '../lib/firebase';
+import { authFetch, getActiveAuthToken } from '../lib/firebase';
 import type { ChannelPostDTO, ChannelSummaryDTO, StatusUpdateDTO, UserProfile } from '../types/chat';
 import {
   MAX_ATTACHMENT_BYTES,
@@ -33,17 +34,32 @@ import {
   isImageMime,
 } from '../utils/chatLogic';
 import {
-  SPOTIFY_CURATED_PRESETS,
   decodeStatusBody,
+  deriveTitleFromMusicUrl,
   encodeStatusBody,
   getStatusFontClass,
-  parseSpotifyUrl,
+  parseMusicUrl,
   type StatusAudience,
   type StatusFontStyle,
-} from '../utils/spotify';
+  type StatusMediaMeta,
+} from '../utils/musicUrl';
+import {
+  formatMediaBytes,
+  formatVideoDuration,
+  getFilterCss,
+  type StatusMediaFilter,
+  type StatusQualityPreset,
+} from '../utils/statusMedia';
 import { Avatar } from './Avatar';
+import { NontonFilmButton } from './NontonFilmButton';
 import { ShortsPlayer } from './ShortsPlayer';
-import { SpotifyPlayer } from './SpotifyPlayer';
+import { MusicUrlPlayer } from './MusicUrlPlayer';
+import {
+  ResolutionBadge,
+  StatusMediaComposer,
+  processImageForUpload,
+  type StatusMediaInspection,
+} from './StatusMediaComposer';
 
 interface UpdatesViewProps {
   user: UserProfile;
@@ -79,24 +95,143 @@ function fileToBase64(file: Blob): Promise<string> {
   });
 }
 
+function StatusCardThumbnail({
+  statusId,
+  type,
+  mediaMeta,
+  fallbackText,
+  stickers,
+  font,
+  bgColor,
+}: {
+  statusId: number;
+  type: string;
+  mediaMeta?: StatusMediaMeta;
+  fallbackText: string;
+  stickers?: string[];
+  font?: StatusFontStyle;
+  bgColor: string;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  const shouldLoad = type === 'image' || type === 'video';
+
+  useEffect(() => {
+    if (!shouldLoad) return;
+    let active = true;
+    let objUrl: string | null = null;
+    void (async () => {
+      try {
+        const res = await authFetch(`/api/status/${statusId}/media`);
+        if (!res.ok || !active) return;
+        const blob = await res.blob();
+        if (!active) return;
+        objUrl = URL.createObjectURL(blob);
+        setUrl(objUrl);
+      } catch {
+        // ignore thumbnail fetch failure
+      }
+    })();
+    return () => {
+      active = false;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+    };
+  }, [statusId, shouldLoad]);
+
+  if (shouldLoad && url) {
+    const cssFilter = getFilterCss(mediaMeta?.filter);
+    return (
+      <div className="relative h-full w-full overflow-hidden rounded-[12px] bg-[#09090B]">
+        {type === 'video' ? (
+          <video
+            src={url}
+            muted
+            playsInline
+            preload="metadata"
+            style={{ filter: cssFilter }}
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          <img
+            src={url}
+            alt={fallbackText || 'Foto status'}
+            style={{ filter: cssFilter }}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+          />
+        )}
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/75 via-black/10 to-black/25" />
+        <div className="pointer-events-none absolute top-2 left-2 right-2 flex items-center justify-between gap-1">
+          <ResolutionBadge media={mediaMeta} compact />
+          {type === 'video' && (
+            <span className="inline-flex items-center gap-0.5 rounded-full bg-black/65 backdrop-blur-sm px-1.5 py-0.5 text-[9px] font-bold text-white border border-white/15">
+              <Video className="h-2.5 w-2.5 text-rose-400" />
+              {typeof mediaMeta?.durationSec === 'number'
+                ? formatVideoDuration(mediaMeta.durationSec)
+                : 'VIDEO'}
+            </span>
+          )}
+        </div>
+        {fallbackText && (
+          <p className="pointer-events-none absolute bottom-1.5 left-2 right-2 line-clamp-1 text-[11px] font-medium text-white drop-shadow">
+            {fallbackText}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        backgroundColor: type === 'music' ? '#121212' : type === 'text' ? bgColor : '#0f172a',
+      }}
+      className="relative h-full w-full rounded-[12px] p-3 flex flex-col items-center justify-center text-center text-[13px] text-white shadow-inner gap-1 overflow-hidden"
+    >
+      {(mediaMeta?.resolutionLabel || mediaMeta?.fps) && (
+        <div className="absolute top-2 left-2">
+          <ResolutionBadge media={mediaMeta} compact />
+        </div>
+      )}
+      <span className={`line-clamp-3 ${getStatusFontClass(font)}`}>{fallbackText}</span>
+      {stickers && stickers.length > 0 && (
+        <span className="text-base">{stickers.slice(0, 4).join(' ')}</span>
+      )}
+    </div>
+  );
+}
+
 function StatusMediaContent({
   statusId,
   type,
   alt,
+  mediaMeta,
 }: {
   statusId: number;
   type: string;
   alt: string;
+  mediaMeta?: StatusMediaMeta;
 }) {
   const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
   useEffect(() => {
     let active = true;
     let objUrl: string | null = null;
+    setFailed(false);
+    setUrl(null);
     void (async () => {
-      const res = await authFetch(`/api/status/${statusId}/media`);
-      if (!res.ok || !active) return;
-      objUrl = URL.createObjectURL(await res.blob());
-      setUrl(objUrl);
+      try {
+        const res = await authFetch(`/api/status/${statusId}/media`);
+        if (!res.ok || !active) {
+          if (active) setFailed(true);
+          return;
+        }
+        const blob = await res.blob();
+        if (!active) return;
+        objUrl = URL.createObjectURL(blob);
+        setUrl(objUrl);
+      } catch {
+        if (active) setFailed(true);
+      }
     })();
     return () => {
       active = false;
@@ -104,21 +239,35 @@ function StatusMediaContent({
     };
   }, [statusId]);
 
-  if (!url) {
+  if (failed) {
     return (
-      <div className="h-44 w-full flex items-center justify-center">
-        <Loader2 className="h-5 w-5 animate-spin text-white/70" />
+      <div className="h-44 w-full rounded-[16px] bg-white/10 flex items-center justify-center text-xs text-white/75">
+        Media gagal dimuat.
       </div>
     );
   }
+
+  if (!url) {
+    return (
+      <div className="h-52 w-full rounded-[18px] bg-white/5 border border-white/10 flex flex-col items-center justify-center gap-2">
+        <Loader2 className="h-6 w-6 animate-spin text-amber-300" />
+        <span className="text-[11px] text-white/70">Memuat media kualitas tinggi...</span>
+      </div>
+    );
+  }
+  const cssFilter = getFilterCss(mediaMeta?.filter);
   if (type === 'video') {
     return (
-      <video
-        src={url}
-        controls
-        playsInline
-        className="max-h-[54vh] w-full rounded-[14px] bg-black object-contain"
-      />
+      <div className="relative overflow-hidden rounded-[18px] bg-black border border-white/15 shadow-2xl">
+        <video
+          src={url}
+          controls
+          playsInline
+          preload="metadata"
+          style={{ filter: cssFilter }}
+          className="max-h-[64vh] w-full bg-black object-contain block"
+        />
+      </div>
     );
   }
   if (type === 'voice') {
@@ -131,7 +280,16 @@ function StatusMediaContent({
       </div>
     );
   }
-  return <img src={url} alt={alt} className="max-h-[54vh] w-full rounded-[14px] object-contain" />;
+  return (
+    <div className="overflow-hidden rounded-[18px] bg-black/50 border border-white/15 shadow-2xl">
+      <img
+        src={url}
+        alt={alt}
+        style={{ filter: cssFilter }}
+        className="max-h-[64vh] w-full object-contain block mx-auto"
+      />
+    </div>
+  );
 }
 
 function ChannelPostImage({ postId }: { postId: number }) {
@@ -187,8 +345,16 @@ export function UpdatesView({ user }: UpdatesViewProps) {
   const [statusStickers, setStatusStickers] = useState<string[]>([]);
   const [statusAudience, setStatusAudience] = useState<StatusAudience>('all');
   const [statusMediaFile, setStatusMediaFile] = useState<File | null>(null);
-  const [statusMusicUrl, setStatusMusicUrl] = useState(SPOTIFY_CURATED_PRESETS[0]!.url);
-  const [statusMusicTitle, setStatusMusicTitle] = useState(SPOTIFY_CURATED_PRESETS[0]!.title);
+  const [statusMediaInfo, setStatusMediaInfo] = useState<StatusMediaInspection | null>(null);
+  const [statusQualityPreset, setStatusQualityPreset] = useState<StatusQualityPreset>('original');
+  const [statusMediaFilter, setStatusMediaFilter] = useState<StatusMediaFilter>('none');
+  const [uploadProgress, setUploadProgress] = useState<{
+    loaded: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  const [statusMusicUrl, setStatusMusicUrl] = useState('');
+  const [statusMusicTitle, setStatusMusicTitle] = useState('');
   const [postingStatus, setPostingStatus] = useState(false);
 
   // Voice status recording
@@ -209,9 +375,6 @@ export function UpdatesView({ user }: UpdatesViewProps) {
   const [showViewersList, setShowViewersList] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
-
-  const imageInputRef = useRef<HTMLInputElement>(null);
-  const videoInputRef = useRef<HTMLInputElement>(null);
 
   // Channels state
   const [channelQuery, setChannelQuery] = useState('');
@@ -380,6 +543,10 @@ export function UpdatesView({ user }: UpdatesViewProps) {
     setStatusText('');
     setStatusStickers([]);
     setStatusMediaFile(null);
+    setStatusMediaInfo(null);
+    setStatusQualityPreset('original');
+    setStatusMediaFilter('none');
+    setUploadProgress(null);
     setVoiceBlob(null);
     setVoiceSeconds(0);
     setStatusFont('sans');
@@ -387,11 +554,156 @@ export function UpdatesView({ user }: UpdatesViewProps) {
     setComposeOpen(false);
   };
 
+  const uploadStatusMediaStream = (
+    blob: Blob,
+    opts: {
+      type: 'image' | 'video' | 'voice';
+      mime: string;
+      body: string;
+      bgColor: string;
+      audience: StatusAudience;
+    },
+  ): Promise<{ ok: boolean; error?: string }> => {
+    return new Promise((resolve) => {
+      const token = getActiveAuthToken();
+      if (!token) {
+        resolve({ ok: false, error: isEn ? 'Session expired.' : 'Sesi berakhir. Silakan masuk ulang.' });
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/status/upload', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.setRequestHeader('X-Media-Mime', encodeURIComponent(opts.mime));
+      xhr.setRequestHeader('X-Status-Type', encodeURIComponent(opts.type));
+      xhr.setRequestHeader('X-Status-Bg', encodeURIComponent(opts.bgColor));
+      xhr.setRequestHeader('X-Status-Audience', encodeURIComponent(opts.audience));
+      xhr.setRequestHeader('X-Status-Body', encodeURIComponent(opts.body));
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          setUploadProgress({
+            loaded: ev.loaded,
+            total: ev.total,
+            percent: Math.round((ev.loaded / ev.total) * 100),
+          });
+        }
+      };
+
+      xhr.onload = () => {
+        try {
+          const data = JSON.parse(xhr.responseText || '{}') as { error?: string };
+          if (xhr.status >= 200 && xhr.status < 300) {
+            resolve({ ok: true });
+          } else {
+            resolve({
+              ok: false,
+              error: data.error || (isEn ? 'Failed to upload media.' : 'Gagal mengunggah media.'),
+            });
+          }
+        } catch {
+          resolve({
+            ok: false,
+            error: xhr.status >= 200 && xhr.status < 300 ? undefined : isEn ? 'Upload failed.' : 'Gagal mengunggah.',
+          });
+        }
+      };
+      xhr.onerror = () => {
+        resolve({ ok: false, error: isEn ? 'Network error during upload.' : 'Koneksi terputus saat mengunggah.' });
+      };
+      xhr.send(blob);
+    });
+  };
+
   const handleCreateStatus = async (e: FormEvent) => {
     e.preventDefault();
     setPostingStatus(true);
     setError(null);
+    setUploadProgress(null);
     try {
+      // Photo & Video use raw binary streaming upload for real 4K / 60fps files (up to 25MB / 100MB)
+      if (statusType === 'image') {
+        if (!statusMediaFile) {
+          setError(isEn ? 'Choose a photo first.' : 'Pilih foto terlebih dahulu.');
+          return;
+        }
+        const processed = await processImageForUpload(
+          statusMediaFile,
+          statusQualityPreset,
+          statusMediaFilter,
+        );
+        const encodedText = encodeStatusBody({
+          text: statusText.trim(),
+          font: statusFont,
+          stickers: statusStickers,
+          media: {
+            width: processed.width ?? statusMediaInfo?.width,
+            height: processed.height ?? statusMediaInfo?.height,
+            fileSizeBytes: processed.blob.size,
+            resolutionLabel: statusMediaInfo?.resolutionLabel,
+            qualityPreset: statusQualityPreset,
+            // Only store live filter CSS when not already baked into canvas export
+            filter: statusQualityPreset === 'original' && statusMediaFilter !== 'none'
+              ? statusMediaFilter
+              : undefined,
+          },
+        });
+        setUploadProgress({ loaded: 0, total: processed.blob.size, percent: 2 });
+        const result = await uploadStatusMediaStream(processed.blob, {
+          type: 'image',
+          mime: processed.mime,
+          body: encodedText,
+          bgColor: statusColor,
+          audience: statusAudience,
+        });
+        if (!result.ok) {
+          setError(result.error || (isEn ? 'Failed to post photo.' : 'Gagal mengunggah foto.'));
+          return;
+        }
+        resetComposer();
+        notify(isEn ? '4K photo status shared!' : 'Status foto berhasil dibagikan!');
+        await loadAll(channelQuery);
+        return;
+      }
+
+      if (statusType === 'video') {
+        if (!statusMediaFile) {
+          setError(isEn ? 'Choose a video first.' : 'Pilih video terlebih dahulu.');
+          return;
+        }
+        const encodedText = encodeStatusBody({
+          text: statusText.trim(),
+          font: statusFont,
+          stickers: statusStickers,
+          media: {
+            width: statusMediaInfo?.width,
+            height: statusMediaInfo?.height,
+            fps: statusMediaInfo?.fps,
+            durationSec: statusMediaInfo?.durationSec,
+            fileSizeBytes: statusMediaFile.size,
+            resolutionLabel: statusMediaInfo?.resolutionLabel,
+            qualityPreset: 'original',
+            filter: statusMediaFilter !== 'none' ? statusMediaFilter : undefined,
+          },
+        });
+        setUploadProgress({ loaded: 0, total: statusMediaFile.size, percent: 2 });
+        const result = await uploadStatusMediaStream(statusMediaFile, {
+          type: 'video',
+          mime: statusMediaFile.type || 'video/mp4',
+          body: encodedText,
+          bgColor: statusColor,
+          audience: statusAudience,
+        });
+        if (!result.ok) {
+          setError(result.error || (isEn ? 'Failed to post video.' : 'Gagal mengunggah video.'));
+          return;
+        }
+        resetComposer();
+        notify(isEn ? '4K/60fps video status shared!' : 'Status video berhasil dibagikan!');
+        await loadAll(channelQuery);
+        return;
+      }
+
       const encodedText = encodeStatusBody({
         text: statusText.trim(),
         font: statusFont,
@@ -407,27 +719,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
         audience: statusAudience,
       };
 
-      if (statusType === 'image') {
-        if (!statusMediaFile) {
-          setError(isEn ? 'Choose an image first.' : 'Pilih foto terlebih dahulu.');
-          return;
-        }
-        payload = {
-          ...payload,
-          mediaMime: statusMediaFile.type,
-          base64Data: await fileToBase64(statusMediaFile),
-        };
-      } else if (statusType === 'video') {
-        if (!statusMediaFile) {
-          setError(isEn ? 'Choose a short video first.' : 'Pilih video pendek terlebih dahulu.');
-          return;
-        }
-        payload = {
-          ...payload,
-          mediaMime: statusMediaFile.type || 'video/mp4',
-          base64Data: await fileToBase64(statusMediaFile),
-        };
-      } else if (statusType === 'voice') {
+      if (statusType === 'voice') {
         if (!voiceBlob) {
           setError(isEn ? 'Record a voice note first.' : 'Rekam suara terlebih dahulu.');
           return;
@@ -447,8 +739,12 @@ export function UpdatesView({ user }: UpdatesViewProps) {
           base64Data: canvas.toDataURL('image/png'),
         };
       } else if (statusType === 'music') {
-        if (!parseSpotifyUrl(statusMusicUrl)) {
-          setError(isEn ? 'Enter a valid open.spotify.com link.' : 'Masukkan link open.spotify.com yang valid.');
+        if (!parseMusicUrl(statusMusicUrl)) {
+          setError(
+            isEn
+              ? 'Enter a valid http:// or https:// music URL.'
+              : 'Masukkan URL musik http:// atau https:// yang valid.',
+          );
           return;
         }
       } else if (!statusText.trim()) {
@@ -470,6 +766,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
       await loadAll(channelQuery);
     } finally {
       setPostingStatus(false);
+      setUploadProgress(null);
     }
   };
 
@@ -522,7 +819,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
   const handleShareStatus = async (st: StatusUpdateDTO) => {
     const meta = decodeStatusBody(st.body);
     const shareText = meta.musicUrl
-      ? `${meta.musicTitle || 'Spotify'} — ${meta.musicUrl}`
+      ? `${meta.musicTitle || 'Musik'} — ${meta.musicUrl}`
       : meta.text || `Status oleh ${st.author.displayName} di Obrol`;
     await navigator.clipboard.writeText(shareText).catch(() => {});
     notify(isEn ? 'Status copied to clipboard!' : 'Isi status disalin!');
@@ -629,7 +926,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
     setStatusType('music');
     setStatusMusicUrl(music.url);
     setStatusMusicTitle(music.title);
-    setStatusText(`Lagi dengerin ${music.title} di Spotify 🎧`);
+    setStatusText(`Lagi dengerin ${music.title} 🎧`);
     setStatusStickers(['🎧', '✨']);
     setComposeOpen(true);
   };
@@ -654,7 +951,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
           {(
             [
               { key: 'status', label: `${t('updates.statusTab')} (${statuses.length})` },
-              { key: 'music', label: isEn ? 'Music' : 'Musik', icon: Music2, iconColor: 'text-[#1DB954]' },
+              { key: 'music', label: isEn ? 'Music' : 'Musik', icon: Music2, iconColor: 'text-[var(--ios-accent)]' },
               { key: 'shorts', label: t('updates.shortsTab'), icon: PlaySquare, iconColor: 'text-[#FF3B30]' },
               { key: 'channels', label: `${t('updates.channelsTab')} (${channels.length})` },
             ] as const
@@ -693,7 +990,7 @@ export function UpdatesView({ user }: UpdatesViewProps) {
       )}
 
       {subTab === 'music' ? (
-        <SpotifyPlayer onShareToStatus={handleShareMusicToStatus} />
+        <MusicUrlPlayer onShareToStatus={handleShareMusicToStatus} />
       ) : subTab === 'shorts' ? (
         <ShortsPlayer />
       ) : loading ? (
@@ -720,8 +1017,8 @@ export function UpdatesView({ user }: UpdatesViewProps) {
                     {myStatuses.length > 0
                       ? `${myStatuses.length} ${isEn ? 'active updates · auto-expire in 24h' : 'pembaruan aktif · otomatis hilang dalam 24 jam'}`
                       : isEn
-                        ? 'Share text, photo, video, voice, drawing or Spotify music'
-                        : 'Bagikan teks, foto, video, suara, coretan, atau lagu Spotify'}
+                        ? 'Share text, photo, video, voice, drawing or music URL'
+                        : 'Bagikan teks, foto, video, suara, coretan, atau URL musik'}
                   </p>
                 </div>
               </div>
@@ -742,24 +1039,39 @@ export function UpdatesView({ user }: UpdatesViewProps) {
               {(
                 [
                   { type: 'text', label: isEn ? 'Text' : 'Teks', icon: PenTool, color: 'text-sky-500' },
-                  { type: 'image', label: isEn ? 'Photo' : 'Foto', icon: ImagePlus, color: 'text-emerald-500' },
-                  { type: 'video', label: 'Video', icon: Video, color: 'text-rose-500' },
+                  { type: 'image', label: isEn ? 'Photo 4K' : 'Foto 4K', icon: ImagePlus, color: 'text-emerald-500', badge: '4K' },
+                  { type: 'video', label: 'Video 4K', icon: Video, color: 'text-rose-500', badge: '60fps' },
                   { type: 'voice', label: isEn ? 'Voice' : 'Suara', icon: Mic, color: 'text-amber-500' },
                   { type: 'music', label: isEn ? 'Music' : 'Musik', icon: Music2, color: 'text-[#1DB954]' },
                   { type: 'draw', label: isEn ? 'Draw' : 'Gambar', icon: Eraser, color: 'text-violet-500' },
                 ] as const
               ).map((item) => {
                 const Icon = item.icon;
+                const badge = 'badge' in item ? item.badge : null;
                 return (
                   <button
                     key={item.type}
                     type="button"
                     onClick={() => {
                       setStatusType(item.type);
+                      setStatusMediaFile(null);
+                      setStatusMediaInfo(null);
+                      setStatusMediaFilter('none');
                       setComposeOpen(true);
                     }}
-                    className="flex flex-col items-center gap-1 rounded-[11px] py-2 bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.09] text-[11px] font-semibold text-black dark:text-white cursor-pointer"
+                    className="relative flex flex-col items-center gap-1 rounded-[11px] py-2 bg-black/[0.03] dark:bg-white/[0.05] hover:bg-black/[0.06] dark:hover:bg-white/[0.09] text-[11px] font-semibold text-black dark:text-white cursor-pointer transition-colors"
                   >
+                    {badge && (
+                      <span
+                        className={`absolute -top-1.5 right-1 rounded-full px-1.5 py-[1px] text-[8.5px] font-extrabold tracking-wide shadow-xs ${
+                          item.type === 'video'
+                            ? 'bg-gradient-to-r from-cyan-400 to-sky-500 text-slate-950'
+                            : 'bg-gradient-to-r from-amber-400 to-orange-500 text-black'
+                        }`}
+                      >
+                        {badge}
+                      </span>
+                    )}
                     <Icon className={`h-4 w-4 ${item.color}`} />
                     {item.label}
                   </button>
@@ -777,35 +1089,39 @@ export function UpdatesView({ user }: UpdatesViewProps) {
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                 {myStatuses.map((st) => {
                   const meta = decodeStatusBody(st.body);
+                  const isVisual = st.type === 'image' || st.type === 'video';
                   return (
                     <button
                       key={st.id}
                       type="button"
                       onClick={() => void handleOpenStatus(st)}
-                      style={{
-                        backgroundColor:
-                          st.type === 'music' ? '#121212' : st.type === 'text' ? st.bgColor : '#0f172a',
-                      }}
-                      className="rounded-[18px] p-4 h-36 flex flex-col justify-between text-left text-white shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
+                      className="group ios-grouped-card p-2 text-left hover:scale-[1.015] transition-all cursor-pointer space-y-2"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <p className={`text-sm line-clamp-3 ${getStatusFontClass(meta.font)}`}>
-                          {meta.text ||
-                            (st.type === 'voice'
-                              ? '🎙️ Status Suara'
-                              : st.type === 'video'
-                                ? '🎬 Status Video'
-                                : st.type === 'music'
-                                  ? `🎧 ${meta.musicTitle || 'Spotify'}`
-                                  : 'Status Foto')}
-                        </p>
-                        {st.type === 'music' && <Music2 className="h-4 w-4 text-[#1DB954] shrink-0" />}
+                      <div className="h-36 w-full">
+                        <StatusCardThumbnail
+                          statusId={st.id}
+                          type={st.type}
+                          mediaMeta={meta.media}
+                          bgColor={st.bgColor}
+                          font={meta.font}
+                          stickers={meta.stickers}
+                          fallbackText={
+                            isVisual
+                              ? meta.text
+                              : meta.text ||
+                                (st.type === 'voice'
+                                  ? '🎙️ Status Suara'
+                                  : st.type === 'music'
+                                    ? `🎧 ${meta.musicTitle || 'Musik'}`
+                                    : 'Status')
+                          }
+                        />
                       </div>
-                      <div className="flex items-center justify-between text-[11px] text-white/80">
-                        <span className="inline-flex items-center gap-1">
+                      <div className="flex items-center justify-between px-1.5 pb-1 text-[11px] text-[#6D6D72] dark:text-[#AEAEB2]">
+                        <span className="inline-flex items-center gap-1 font-medium">
                           <Eye className="h-3 w-3" /> {st.viewCount} · {audienceLabel(st.audience, isEn)}
                         </span>
-                        <span>{formatRemainingTime(st.expiresAt)}</span>
+                        <span className="font-mono text-[10.5px]">{formatRemainingTime(st.expiresAt)}</span>
                       </div>
                     </button>
                   );
@@ -829,12 +1145,13 @@ export function UpdatesView({ user }: UpdatesViewProps) {
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
                 {otherStatuses.map((st) => {
                   const meta = decodeStatusBody(st.body);
+                  const isVisual = st.type === 'image' || st.type === 'video';
                   return (
                     <button
                       key={st.id}
                       type="button"
                       onClick={() => void handleOpenStatus(st)}
-                      className={`ios-grouped-card p-3.5 text-left hover:scale-[1.01] transition-all cursor-pointer space-y-3 ${
+                      className={`group ios-grouped-card p-3 text-left hover:scale-[1.015] transition-all cursor-pointer space-y-2.5 ${
                         st.viewedByMe ? '' : 'border-2 border-[var(--ios-accent)]'
                       }`}
                     >
@@ -853,30 +1170,29 @@ export function UpdatesView({ user }: UpdatesViewProps) {
                             {formatRemainingTime(st.expiresAt)}
                           </div>
                         </div>
-                        {st.type === 'music' && <Music2 className="h-4 w-4 text-[#1DB954]" />}
+                        {st.type === 'music' && <Music2 className="h-4 w-4 text-[var(--ios-accent)]" />}
                         {st.type === 'voice' && <Mic className="h-4 w-4 text-amber-500" />}
                         {st.type === 'video' && <Video className="h-4 w-4 text-rose-500" />}
                       </div>
-                      <div
-                        style={{
-                          backgroundColor:
-                            st.type === 'music' ? '#121212' : st.type === 'text' ? st.bgColor : '#0f172a',
-                        }}
-                        className="rounded-[12px] p-3 h-24 flex flex-col items-center justify-center text-center text-[13px] text-white line-clamp-3 shadow-inner gap-1"
-                      >
-                        <span className={getStatusFontClass(meta.font)}>
-                          {meta.text ||
-                            (st.type === 'voice'
-                              ? 'Putar Status Suara'
-                              : st.type === 'video'
-                                ? 'Putar Video Status'
-                                : st.type === 'music'
-                                  ? meta.musicTitle || 'Lagu Spotify'
-                                  : 'Lihat Foto')}
-                        </span>
-                        {meta.stickers && meta.stickers.length > 0 && (
-                          <span className="text-base">{meta.stickers.slice(0, 4).join(' ')}</span>
-                        )}
+                      <div className="h-32 w-full">
+                        <StatusCardThumbnail
+                          statusId={st.id}
+                          type={st.type}
+                          mediaMeta={meta.media}
+                          bgColor={st.bgColor}
+                          font={meta.font}
+                          stickers={meta.stickers}
+                          fallbackText={
+                            isVisual
+                              ? meta.text
+                              : meta.text ||
+                                (st.type === 'voice'
+                                  ? 'Putar Status Suara'
+                                  : st.type === 'music'
+                                    ? meta.musicTitle || 'Musik'
+                                    : 'Lihat Foto')
+                          }
+                        />
                       </div>
                     </button>
                   );
@@ -885,28 +1201,28 @@ export function UpdatesView({ user }: UpdatesViewProps) {
             )}
           </section>
 
-          {/* Dual quick promo cards: Spotify + YouTube Shorts */}
+          {/* Dual quick promo cards: Music URL + YouTube Shorts */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <section className="ios-grouped-card p-4 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
-                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] bg-[#1DB954]/15 text-[#1DB954]">
+                <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[12px] ios-accent-soft ios-accent-text">
                   <Music2 className="h-5 w-5" />
                 </span>
                 <div className="min-w-0">
                   <div className="text-[14px] font-semibold text-black dark:text-white truncate">
-                    {isEn ? 'Spotify Music Hub' : 'Dengarkan Spotify'}
+                    {isEn ? 'Music URL Player' : 'Pemutar URL Musik'}
                   </div>
                   <div className="text-[11.5px] text-[#8E8E93] truncate">
-                    {isEn ? 'Connect account or play any playlist' : 'Putar lagu favorit & bagikan ke status'}
+                    {isEn ? 'Paste a music URL & play right here' : 'Tempel URL musik & putar langsung'}
                   </div>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setSubTab('music')}
-                className="h-8 rounded-full bg-[#1DB954] px-3.5 text-[12px] font-semibold text-white shrink-0 cursor-pointer"
+                className="h-8 rounded-full ios-accent-bg px-3.5 text-[12px] font-semibold text-white shrink-0 cursor-pointer"
               >
-                {isEn ? 'Listen' : 'Putar'}
+                {isEn ? 'Open' : 'Buka'}
               </button>
             </section>
 
@@ -933,6 +1249,9 @@ export function UpdatesView({ user }: UpdatesViewProps) {
               </button>
             </section>
           </div>
+
+          {/* Animated Nonton Film (LK21) Cinema Banner */}
+          <NontonFilmButton variant="card" />
         </div>
       ) : (
         /* Channels Tab */
@@ -1233,21 +1552,30 @@ export function UpdatesView({ user }: UpdatesViewProps) {
         </div>
       )}
 
-      {/* Create Status Modal (Text / Image / Video / Voice / Music / Draw + Stickers + Fonts + Audience) */}
+      {/* Create Status Modal (Text / Image 4K / Video 4K 60fps / Voice / Music / Draw) */}
       {composeOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3 sm:p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-md p-3 sm:p-4">
           <form
             onSubmit={(e) => void handleCreateStatus(e)}
-            className="w-full max-w-lg max-h-[92dvh] overflow-y-auto ios-grouped-card p-5 shadow-2xl space-y-4"
+            className={`w-full ${
+              statusType === 'image' || statusType === 'video' ? 'max-w-xl' : 'max-w-lg'
+            } max-h-[92dvh] overflow-y-auto chat-scrollbar ios-grouped-card p-5 shadow-2xl space-y-4 animate-modal-in`}
           >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-black dark:text-white">
-                {isEn ? 'Create Status Update' : 'Buat Status Baru'}
-              </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-base font-bold text-black dark:text-white truncate">
+                  {isEn ? 'Create Status Update' : 'Buat Status Baru'}
+                </h2>
+                {(statusType === 'image' || statusType === 'video') && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-2 py-0.5 text-[9.5px] font-extrabold text-black shrink-0">
+                    {statusType === 'video' ? '4K · 60 FPS' : '4K UHD'}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={resetComposer}
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] cursor-pointer"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1] cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1269,6 +1597,11 @@ export function UpdatesView({ user }: UpdatesViewProps) {
                   key={item.k}
                   type="button"
                   onClick={() => {
+                    if (statusType !== item.k) {
+                      setStatusMediaFile(null);
+                      setStatusMediaInfo(null);
+                      setStatusMediaFilter('none');
+                    }
                     setStatusType(item.k);
                     setError(null);
                   }}
@@ -1340,76 +1673,24 @@ export function UpdatesView({ user }: UpdatesViewProps) {
               </div>
             )}
 
-            {statusType === 'image' && (
-              <div className="space-y-2.5">
-                <input
-                  ref={imageInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f && isImageMime(f.type) && f.size <= MAX_ATTACHMENT_BYTES) {
-                      setStatusMediaFile(f);
-                    } else if (f) {
-                      setError(isEn ? 'Use PNG/JPG/WebP/GIF max 2.5 MB.' : 'Gunakan PNG/JPG/WebP/GIF maksimal 2,5 MB.');
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => imageInputRef.current?.click()}
-                  className="w-full h-32 rounded-[16px] border-2 border-dashed border-black/15 dark:border-white/20 flex flex-col items-center justify-center gap-1 text-xs text-[#8E8E93] cursor-pointer"
-                >
-                  <ImagePlus className="h-6 w-6 ios-accent-text" />
-                  <span>{statusMediaFile ? statusMediaFile.name : isEn ? 'Choose photo (max 2.5 MB)' : 'Pilih foto (maks. 2,5 MB)'}</span>
-                </button>
-                <input
-                  value={statusText}
-                  onChange={(e) => setStatusText(e.target.value)}
-                  placeholder={isEn ? 'Add caption (optional)...' : 'Tambah keterangan foto (opsional)...'}
-                  className="w-full h-10 rounded-[12px] bg-[#E5E5EA]/70 dark:bg-[#2C2C2E] px-3 text-sm text-black dark:text-white outline-none"
-                />
-              </div>
-            )}
-
-            {statusType === 'video' && (
-              <div className="space-y-2.5">
-                <input
-                  ref={videoInputRef}
-                  type="file"
-                  accept="video/mp4,video/webm,video/quicktime"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f && f.size <= 3_500_000) {
-                      setStatusMediaFile(f);
-                    } else if (f) {
-                      setError(isEn ? 'Max video size is 3.5 MB.' : 'Ukuran video maksimal 3,5 MB.');
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => videoInputRef.current?.click()}
-                  className="w-full h-32 rounded-[16px] border-2 border-dashed border-black/15 dark:border-white/20 flex flex-col items-center justify-center gap-1 text-xs text-[#8E8E93] cursor-pointer"
-                >
-                  <Video className="h-6 w-6 text-rose-500" />
-                  <span>
-                    {statusMediaFile
-                      ? statusMediaFile.name
-                      : isEn
-                        ? 'Choose short video MP4/WebM (max 3.5 MB)'
-                        : 'Pilih video pendek MP4/WebM (maks. 3,5 MB)'}
-                  </span>
-                </button>
-                <input
-                  value={statusText}
-                  onChange={(e) => setStatusText(e.target.value)}
-                  placeholder={isEn ? 'Add caption (optional)...' : 'Tambah keterangan video (opsional)...'}
-                  className="w-full h-10 rounded-[12px] bg-[#E5E5EA]/70 dark:bg-[#2C2C2E] px-3 text-sm text-black dark:text-white outline-none"
-                />
-              </div>
+            {(statusType === 'image' || statusType === 'video') && (
+              <StatusMediaComposer
+                mode={statusType}
+                isEn={isEn}
+                file={statusMediaFile}
+                caption={statusText}
+                qualityPreset={statusQualityPreset}
+                filter={statusMediaFilter}
+                uploadProgress={uploadProgress}
+                onSelectFile={(f, info) => {
+                  setStatusMediaFile(f);
+                  setStatusMediaInfo(info);
+                }}
+                onCaptionChange={setStatusText}
+                onQualityChange={setStatusQualityPreset}
+                onFilterChange={setStatusMediaFilter}
+                onError={setError}
+              />
             )}
 
             {statusType === 'voice' && (
@@ -1448,36 +1729,37 @@ export function UpdatesView({ user }: UpdatesViewProps) {
             {statusType === 'music' && (
               <div className="space-y-3">
                 <div className="rounded-[14px] bg-[#121212] p-3.5 text-white space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[#1DB954]">
-                    <Music2 className="h-4 w-4" /> Spotify Music Status
+                  <div className="flex items-center gap-2 text-xs font-semibold text-white/90">
+                    <Music2 className="h-4 w-4 text-[var(--ios-accent)]" /> {isEn ? 'Music URL Status' : 'Status URL Musik'}
                   </div>
                   <input
                     value={statusMusicTitle}
                     onChange={(e) => setStatusMusicTitle(e.target.value)}
-                    placeholder={isEn ? 'Song / playlist title' : 'Judul lagu / playlist'}
+                    placeholder={isEn ? 'Song title (optional)' : 'Judul lagu (opsional)'}
                     className="w-full h-9 rounded-[10px] bg-white/10 px-3 text-xs text-white placeholder:text-white/50 outline-none"
                   />
                   <input
+                    type="url"
                     value={statusMusicUrl}
-                    onChange={(e) => setStatusMusicUrl(e.target.value)}
-                    placeholder="https://open.spotify.com/track/..."
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setStatusMusicUrl(val);
+                      if (!statusMusicTitle.trim() && parseMusicUrl(val)) {
+                        setStatusMusicTitle(deriveTitleFromMusicUrl(val));
+                      }
+                    }}
+                    placeholder={
+                      isEn
+                        ? 'https://example.com/song.mp3 or YouTube / SoundCloud link'
+                        : 'https://contoh.com/lagu.mp3 atau link YouTube / SoundCloud'
+                    }
                     className="w-full h-9 rounded-[10px] bg-white/10 px-3 text-xs text-white font-mono placeholder:text-white/50 outline-none"
                   />
-                  <div className="flex flex-wrap gap-1">
-                    {SPOTIFY_CURATED_PRESETS.slice(0, 4).map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => {
-                          setStatusMusicTitle(p.title);
-                          setStatusMusicUrl(p.url);
-                        }}
-                        className="rounded-full bg-[#1DB954]/20 px-2.5 py-0.5 text-[10.5px] font-semibold text-[#4ade80] cursor-pointer"
-                      >
-                        {p.title}
-                      </button>
-                    ))}
-                  </div>
+                  <p className="text-[11px] text-white/60">
+                    {isEn
+                      ? 'Supports direct audio (.mp3, .m4a, .ogg), YouTube, SoundCloud, or any https:// link.'
+                      : 'Mendukung audio langsung (.mp3, .m4a, .ogg), YouTube, SoundCloud, atau tautan https:// lainnya.'}
+                  </p>
                 </div>
                 <input
                   value={statusText}
@@ -1601,22 +1883,22 @@ export function UpdatesView({ user }: UpdatesViewProps) {
       {/* Status Viewer */}
       {viewingStatus && (() => {
         const meta = decodeStatusBody(viewingStatus.body);
-        const spotifyParsed = meta.musicUrl ? parseSpotifyUrl(meta.musicUrl) : null;
+        const musicParsed = meta.musicUrl ? parseMusicUrl(meta.musicUrl) : null;
         return (
           <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 backdrop-blur-md p-3 sm:p-4"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/92 backdrop-blur-xl p-3 sm:p-4"
             onClick={() => setViewingStatus(null)}
           >
             <div
               style={{
-                backgroundColor:
+                background:
                   viewingStatus.type === 'music'
-                    ? '#121212'
+                    ? 'linear-gradient(160deg, #18181B, #09090B)'
                     : viewingStatus.type === 'text'
                       ? viewingStatus.bgColor
-                      : '#0f172a',
+                      : 'linear-gradient(165deg, #111827, #020617)',
               }}
-              className="w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-[24px] p-5 text-white shadow-2xl space-y-4"
+              className="w-full max-w-xl max-h-[94dvh] overflow-y-auto chat-scrollbar rounded-[26px] p-4 sm:p-5 text-white shadow-2xl border border-white/15 space-y-4 animate-modal-in"
               onClick={(e) => e.stopPropagation()}
             >
               {/* Progress bar */}
@@ -1633,12 +1915,30 @@ export function UpdatesView({ user }: UpdatesViewProps) {
                     size="sm"
                   />
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold truncate">
-                      {viewingStatus.author.displayName}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-semibold truncate">
+                        {viewingStatus.author.displayName}
+                      </span>
+                      <ResolutionBadge media={meta.media} compact />
                     </div>
-                    <div className="text-[10.5px] text-white/75">
-                      {formatRemainingTime(viewingStatus.expiresAt)} ·{' '}
-                      {audienceLabel(viewingStatus.audience, isEn)}
+                    <div className="text-[10.5px] text-white/75 flex items-center gap-1.5 flex-wrap">
+                      <span>{formatRemainingTime(viewingStatus.expiresAt)}</span>
+                      <span>·</span>
+                      <span>{audienceLabel(viewingStatus.audience, isEn)}</span>
+                      {meta.media?.width && meta.media?.height && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">
+                            {meta.media.width}×{meta.media.height}
+                          </span>
+                        </>
+                      )}
+                      {typeof meta.media?.fileSizeBytes === 'number' && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono">{formatMediaBytes(meta.media.fileSizeBytes)}</span>
+                        </>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1677,20 +1977,61 @@ export function UpdatesView({ user }: UpdatesViewProps) {
                   statusId={viewingStatus.id}
                   type={viewingStatus.type}
                   alt={meta.text || 'Media status'}
+                  mediaMeta={meta.media}
                 />
               )}
 
-              {spotifyParsed && (
-                <div className="rounded-[14px] overflow-hidden border border-white/10">
-                  <iframe
-                    src={spotifyParsed.embedUrl}
-                    title={meta.musicTitle || 'Spotify Status'}
-                    width="100%"
-                    height="152"
-                    allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-                    loading="lazy"
-                    className="w-full border-0 block"
-                  />
+              {musicParsed && (
+                <div className="rounded-[14px] overflow-hidden border border-white/10 bg-black/40 p-3">
+                  {musicParsed.kind === 'audio' ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-white/90">
+                        <Music2 className="h-4 w-4 text-[var(--ios-accent)] shrink-0" />
+                        <span className="truncate">{meta.musicTitle || deriveTitleFromMusicUrl(musicParsed.openUrl)}</span>
+                      </div>
+                      <audio controls preload="metadata" src={musicParsed.openUrl} className="w-full" />
+                    </div>
+                  ) : musicParsed.kind === 'youtube' && musicParsed.embedUrl ? (
+                    <div className="relative w-full aspect-video rounded-[10px] overflow-hidden bg-black">
+                      <iframe
+                        src={musicParsed.embedUrl}
+                        title={meta.musicTitle || 'Music Status'}
+                        allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        allowFullScreen
+                        loading="lazy"
+                        className="absolute inset-0 h-full w-full border-0"
+                      />
+                    </div>
+                  ) : musicParsed.kind === 'soundcloud' && musicParsed.embedUrl ? (
+                    <iframe
+                      src={musicParsed.embedUrl}
+                      title={meta.musicTitle || 'Music Status'}
+                      width="100%"
+                      height="166"
+                      allow="autoplay"
+                      loading="lazy"
+                      className="w-full border-0 block rounded-[10px]"
+                    />
+                  ) : (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          {meta.musicTitle || musicParsed.host}
+                        </div>
+                        <div className="text-[11px] text-white/60 truncate">{musicParsed.openUrl}</div>
+                      </div>
+                      <a
+                        href={musicParsed.openUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-white/15 px-3 text-[11px] font-semibold text-white hover:bg-white/25"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        {isEn ? 'Open' : 'Buka'}
+                      </a>
+                    </div>
+                  )}
                 </div>
               )}
 

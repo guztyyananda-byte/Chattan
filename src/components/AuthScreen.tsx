@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, Loader2, MessageSquare, Moon, Phone, ShieldCheck, Sun } from 'lucide-react';
+import { ArrowLeft, Headphones, Loader2, MessageSquare, Moon, Phone, ShieldCheck, Sun } from 'lucide-react';
 import { setPhoneSessionToken, signInWithGoogle } from '../lib/firebase';
 import type { UserProfile } from '../types/chat';
 import { isValidPhoneNumber, maskPhoneNumber, normalizePhoneNumber } from '../utils/chatLogic';
@@ -7,6 +7,7 @@ import { unlockAudio } from '../utils/sound';
 import type { ThemeMode } from '../utils/theme';
 import { useLanguage } from '../contexts/LanguageContext';
 import { AdminPortalModal } from './AdminPortalModal';
+import { AdminSupportModal } from './AdminSupportModal';
 
 interface AuthScreenProps {
   theme: ThemeMode;
@@ -24,7 +25,23 @@ export function AuthScreen({
   externalError,
 }: AuthScreenProps) {
   const { language, setLanguage, t } = useLanguage();
-  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminOpen, setAdminOpen] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('admin') === '1';
+  });
+  const [supportOpen, setSupportOpen] = useState(false);
+  const [supportTab, setSupportTab] = useState<'chat' | 'report'>('chat');
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setAdminOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   const [phoneStep, setPhoneStep] = useState<PhoneStep>('enter-phone');
   const [phoneInput, setPhoneInput] = useState('');
   const [normalizedPhone, setNormalizedPhone] = useState('');
@@ -34,10 +51,68 @@ export function AuthScreen({
   const [smsDelivered, setSmsDelivered] = useState(false);
   const [resendSeconds, setResendSeconds] = useState(0);
   const [googleLoading, setGoogleLoading] = useState(false);
+  const [instagramLoading, setInstagramLoading] = useState(false);
   const [phoneLoading, setPhoneLoading] = useState(false);
   const [error, setError] = useState<string | null>(externalError ?? null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const otpRef = useRef<HTMLInputElement>(null);
+  const igPopupRef = useRef<Window | null>(null);
+  const igPollRef = useRef<number | null>(null);
+
+  const stopIgPolling = () => {
+    if (igPollRef.current !== null) {
+      window.clearInterval(igPollRef.current);
+      igPollRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    const completeIgLogin = async () => {
+      try {
+        const res = await fetch('/api/auth/instagram/session', { credentials: 'include' });
+        if (!res.ok) throw new Error('Gagal memuat sesi Instagram.');
+        const data = (await res.json()) as {
+          connected?: boolean;
+          token?: string;
+          user?: UserProfile;
+        };
+        if (data.connected && data.token && data.user) {
+          setPhoneSessionToken(data.token);
+          onPhoneAuthenticated(data.user);
+        } else {
+          setError('Sesi Instagram tidak ditemukan. Pastikan cookie pihak ketiga diizinkan lalu coba lagi.');
+        }
+      } catch {
+        setError('Gagal menyelesaikan login Instagram. Silakan coba lagi.');
+      }
+    };
+
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (!igPopupRef.current || event.source !== igPopupRef.current) return;
+      const payload = event.data as { type?: string; provider?: string; error?: string } | null;
+      if (!payload || payload.provider !== 'instagram') return;
+
+      if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+        stopIgPolling();
+        igPopupRef.current = null;
+        setInstagramLoading(false);
+        setError(null);
+        void completeIgLogin();
+      } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+        stopIgPolling();
+        igPopupRef.current = null;
+        setInstagramLoading(false);
+        setError(payload.error || 'Login Instagram dibatalkan atau gagal.');
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopIgPolling();
+    };
+  }, [onPhoneAuthenticated]);
 
   useEffect(() => {
     if (externalError) setError(externalError);
@@ -77,6 +152,60 @@ export function AuthScreen({
       }
     } finally {
       setGoogleLoading(false);
+    }
+  };
+
+  const handleInstagramSignIn = async () => {
+    unlockAudio();
+    setError(null);
+    setInfoMessage(null);
+    setInstagramLoading(true);
+    try {
+      const res = await fetch('/api/auth/instagram/url', { credentials: 'include' });
+      const data = (await res.json().catch(() => null)) as { url?: string; error?: string } | null;
+      if (!res.ok || !data?.url) {
+        setInstagramLoading(false);
+        setError(
+          data?.error ||
+            'Login resmi Instagram belum dikonfigurasi. Tambahkan INSTAGRAM_CLIENT_ID dan INSTAGRAM_CLIENT_SECRET di Settings > Secrets.',
+        );
+        return;
+      }
+
+      const popup = window.open(data.url, 'instagram_oauth_popup', 'width=600,height=720');
+      if (!popup) {
+        setInstagramLoading(false);
+        setError('Popup login Instagram diblokir oleh browser. Izinkan popup untuk situs ini.');
+        return;
+      }
+
+      igPopupRef.current = popup;
+      stopIgPolling();
+      igPollRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        stopIgPolling();
+        igPopupRef.current = null;
+        setInstagramLoading(false);
+        try {
+          const statusRes = await fetch('/api/auth/instagram/session', { credentials: 'include' });
+          if (statusRes.ok) {
+            const sessionData = (await statusRes.json()) as {
+              connected?: boolean;
+              token?: string;
+              user?: UserProfile;
+            };
+            if (sessionData.connected && sessionData.token && sessionData.user) {
+              setPhoneSessionToken(sessionData.token);
+              onPhoneAuthenticated(sessionData.user);
+            }
+          }
+        } catch {
+          // Ignore transient status check errors when user closes popup
+        }
+      }, 500);
+    } catch {
+      setInstagramLoading(false);
+      setError('Tidak dapat terhubung ke server untuk login Instagram.');
     }
   };
 
@@ -175,15 +304,34 @@ export function AuthScreen({
 
   return (
     <main className="min-h-dvh w-full bg-[#F2F2F7] dark:bg-black flex flex-col lg:flex-row relative overflow-hidden">
-      <div className="absolute right-4 top-4 z-20 flex items-center gap-2">
+      <div className="absolute right-4 top-4 z-20 flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end max-w-[calc(100vw-2rem)]">
         <button
           type="button"
           onClick={() => setAdminOpen(true)}
           aria-label={language === 'en' ? 'Open Admin Panel' : 'Buka Panel Admin'}
-          className="inline-flex h-10 items-center gap-1.5 rounded-full ios-glass border border-black/[0.08] dark:border-white/[0.12] px-3.5 text-[12px] font-semibold text-black dark:text-white active:scale-95 transition-all cursor-pointer shadow-xs hover:bg-white/90 dark:hover:bg-white/[0.12]"
+          className="inline-flex h-10 items-center gap-1.5 rounded-full ios-glass border border-black/[0.08] dark:border-white/[0.12] px-3 sm:px-3.5 text-[11.5px] sm:text-[12px] font-semibold text-black dark:text-white hover:bg-black/[0.05] dark:hover:bg-white/[0.08] active:scale-95 transition-all cursor-pointer shadow-xs whitespace-nowrap"
         >
-          <ShieldCheck className="h-4 w-4 ios-accent-text" aria-hidden="true" />
-          <span>Admin</span>
+          <ShieldCheck className="h-3.5 w-3.5 ios-accent-text shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline">
+            {language === 'en' ? 'Admin Panel' : 'Panel Admin'}
+          </span>
+          <span className="sm:hidden">Admin</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setSupportTab('report');
+            setSupportOpen(true);
+          }}
+          aria-label={language === 'en' ? 'Report to Admin' : 'Chat Admin & Laporkan'}
+          className="animate-support-fab-glow inline-flex h-10 items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 via-teal-600 to-sky-600 px-3 sm:px-3.5 text-[11.5px] sm:text-[12px] font-bold text-white border border-white/25 hover:scale-[1.03] active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+        >
+          <Headphones className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="h-1.5 w-1.5 rounded-full bg-[#4ADE80] shrink-0 animate-presence-ping" aria-hidden="true" />
+          <span className="hidden sm:inline">
+            {language === 'en' ? 'Chat Admin / Report' : 'Chat Admin / Lapor'}
+          </span>
+          <span className="sm:hidden">{language === 'en' ? 'Report' : 'Lapor'}</span>
         </button>
         <div
           role="group"
@@ -256,7 +404,7 @@ export function AuthScreen({
       </div>
 
       {/* Auth form */}
-      <div className="flex-1 flex flex-col justify-center px-5 py-10 sm:px-10 lg:px-16 xl:px-24 bg-[#F2F2F7] dark:bg-black lg:border-l lg:border-black/[0.08] dark:lg:border-white/[0.1]">
+      <div className="flex-1 flex flex-col justify-center px-5 pt-20 pb-8 sm:py-16 lg:pt-20 lg:pb-10 sm:px-10 lg:px-16 xl:px-24 bg-[#F2F2F7] dark:bg-black lg:border-l lg:border-black/[0.08] dark:lg:border-white/[0.1]">
         <div className="mx-auto w-full max-w-[420px] ios-grouped-card p-6 sm:p-8 shadow-xs animate-hero-rise-delay-2">
           <div className="flex lg:hidden items-center gap-2.5 mb-6">
             <span className="inline-flex h-10 w-10 items-center justify-center rounded-[12px] ios-accent-bg text-white shadow-sm">
@@ -288,7 +436,7 @@ export function AuthScreen({
               <button
                 type="button"
                 onClick={handleGoogleSignIn}
-                disabled={googleLoading || phoneLoading}
+                disabled={googleLoading || instagramLoading || phoneLoading}
                 className="w-full h-12 inline-flex items-center justify-center gap-3 rounded-[14px] border border-black/[0.12] dark:border-white/[0.16] bg-[#F9F9FB] dark:bg-[#2C2C2E] px-4 text-[15px] font-medium text-black dark:text-white hover:bg-black/[0.04] dark:hover:bg-white/[0.08] active:scale-[0.98] transition-all disabled:opacity-60 cursor-pointer"
               >
                 {googleLoading ? (
@@ -302,6 +450,30 @@ export function AuthScreen({
                   </svg>
                 )}
                 <span>{googleLoading ? 'Google...' : t('auth.googleBtn')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleInstagramSignIn}
+                disabled={instagramLoading || googleLoading || phoneLoading}
+                className="mt-2.5 w-full h-12 inline-flex items-center justify-center gap-3 rounded-[14px] border border-pink-500/25 dark:border-pink-400/25 bg-gradient-to-r from-[#833AB4] via-[#E1306C] to-[#F77737] px-4 text-[15px] font-medium text-white shadow-xs hover:brightness-105 active:scale-[0.98] transition-all disabled:opacity-60 cursor-pointer"
+              >
+                {instagramLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-white" aria-hidden="true" />
+                ) : (
+                  <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="2" y="2" width="20" height="20" rx="5" ry="5" />
+                    <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                    <line x1="17.5" y1="6.5" x2="17.51" y2="6.5" />
+                  </svg>
+                )}
+                <span>
+                  {instagramLoading
+                    ? 'Instagram...'
+                    : language === 'en'
+                      ? 'Continue with Instagram'
+                      : 'Lanjutkan dengan Instagram'}
+                </span>
               </button>
 
               <div className="my-6 flex items-center gap-3">
@@ -477,21 +649,36 @@ export function AuthScreen({
           <p className="mt-8 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             Pesan dan ruang obrolan tersimpan secara permanen di database dan tersinkronisasi instan melalui WebSocket.
           </p>
-          <div className="mt-6 pt-5 border-t border-black/[0.06] dark:border-white/[0.08] flex items-center justify-between gap-2">
-            <span className="text-[11.5px] text-slate-500 dark:text-slate-400">
-              {language === 'en' ? 'Manage accounts & online users' : 'Kelola akun & status online'}
-            </span>
+          <div className="mt-6 pt-5 border-t border-black/[0.06] dark:border-white/[0.08] flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSupportTab('report');
+                setSupportOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full bg-teal-500/10 hover:bg-teal-500/18 px-3.5 py-1.5 text-[11.5px] font-semibold text-teal-700 dark:text-teal-300 transition-all cursor-pointer active:scale-95"
+            >
+              <Headphones className="h-3.5 w-3.5" aria-hidden="true" />
+              {language === 'en' ? 'Chat Admin & Report' : 'Chat Admin & Laporkan'}
+            </button>
             <button
               type="button"
               onClick={() => setAdminOpen(true)}
-              className="inline-flex items-center gap-1 text-[12px] font-semibold ios-accent-text hover:opacity-80 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-full bg-black/[0.05] hover:bg-black/[0.09] dark:bg-white/[0.08] dark:hover:bg-white/[0.14] px-3.5 py-1.5 text-[11.5px] font-semibold text-slate-700 dark:text-slate-200 transition-all cursor-pointer active:scale-95"
             >
-              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <ShieldCheck className="h-3.5 w-3.5 ios-accent-text" aria-hidden="true" />
               {language === 'en' ? 'Admin Panel' : 'Panel Admin'}
             </button>
           </div>
         </div>
       </div>
+
+      <AdminSupportModal
+        open={supportOpen}
+        initialTab={supportTab}
+        isEn={language === 'en'}
+        onClose={() => setSupportOpen(false)}
+      />
 
       <AdminPortalModal open={adminOpen} onClose={() => setAdminOpen(false)} />
     </main>

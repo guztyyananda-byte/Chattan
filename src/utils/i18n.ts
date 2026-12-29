@@ -68,6 +68,7 @@ const ID_DICT = {
 
   // Navigation tabs
   'nav.chats': 'Obrolan',
+  'nav.live': 'Live',
   'nav.updates': 'Pembaruan',
   'nav.location': 'Lokasi',
   'nav.communities': 'Komunitas',
@@ -129,7 +130,7 @@ const ID_DICT = {
 
   // Updates view
   'updates.title': 'Pembaruan',
-  'updates.subtitle': 'Status 24 jam, Musik Spotify, Shorts & saluran',
+  'updates.subtitle': 'Status 24 jam, Musik, Shorts & saluran',
   'updates.statusTab': 'Status',
   'updates.shortsTab': 'Shorts',
   'updates.channelsTab': 'Saluran',
@@ -162,6 +163,7 @@ const EN_DICT: Record<TranslationKey, string> = {
 
   // Navigation tabs
   'nav.chats': 'Chats',
+  'nav.live': 'Live',
   'nav.updates': 'Updates',
   'nav.location': 'Location',
   'nav.communities': 'Communities',
@@ -223,7 +225,7 @@ const EN_DICT: Record<TranslationKey, string> = {
 
   // Updates view
   'updates.title': 'Updates',
-  'updates.subtitle': '24h statuses, Spotify Music, Shorts & channels',
+  'updates.subtitle': '24h statuses, Music, Shorts & channels',
   'updates.statusTab': 'Status',
   'updates.shortsTab': 'Shorts',
   'updates.channelsTab': 'Channels',

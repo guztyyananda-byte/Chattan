@@ -18,6 +18,7 @@ export default defineConfig({
   out: './drizzle',
   dialect: 'postgresql',
   schemaFilter: ['public'],
+  tablesFilter: ['!nokos_*'],
   dbCredentials: {
     host: sqlHost,
     user,

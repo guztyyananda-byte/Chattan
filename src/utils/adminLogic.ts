@@ -30,12 +30,6 @@ export interface AdminOverviewStats {
   totalMessages: number;
 }
 
-export interface AdminStatusDTO {
-  configured: boolean;
-  source: 'env' | 'db' | 'none';
-  usernameHint: string | null;
-}
-
 export interface AdminUserDetailDTO {
   user: AdminUserDTO;
   rooms: Array<{
@@ -257,3 +251,89 @@ export function validateAdminUserPatch(
 
   return { ok: true, data };
 }
+
+export type AdminAnalyticsRangeDays = 7 | 14 | 30;
+
+export interface AdminAnalyticsPointDTO {
+  date: string;
+  label: string;
+  messages: number;
+  activeUsers: number;
+}
+
+export interface AdminAnalyticsDTO {
+  days: AdminAnalyticsRangeDays;
+  totalMessagesInRange: number;
+  peakMessages: number;
+  peakDate: string | null;
+  avgMessagesPerDay: number;
+  activeUsersInRange: number;
+  points: AdminAnalyticsPointDTO[];
+}
+
+export function parseAnalyticsDays(raw: unknown): AdminAnalyticsRangeDays {
+  const n = Number(raw);
+  if (n === 14) return 14;
+  if (n === 30) return 30;
+  return 7;
+}
+
+export function formatUtcDateKey(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(date.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function buildDailyAnalyticsSeries(
+  days: AdminAnalyticsRangeDays,
+  messageCountsByDay: Record<string, number>,
+  activeUsersByDay: Record<string, number>,
+  activeUsersInRange: number,
+  now: Date = new Date(),
+  lang: 'id' | 'en' = 'id',
+): AdminAnalyticsDTO {
+  const points: AdminAnalyticsPointDTO[] = [];
+  const locale = lang === 'en' ? 'en-US' : 'id-ID';
+  const anchorUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+
+  let totalMessagesInRange = 0;
+  let peakMessages = 0;
+  let peakDate: string | null = null;
+
+  for (let i = days - 1; i >= 0; i -= 1) {
+    const dayDate = new Date(anchorUtc - i * 86_400_000);
+    const key = formatUtcDateKey(dayDate);
+    const messagesCount = Math.max(0, Math.round(Number(messageCountsByDay[key] || 0)));
+    const activeCount = Math.max(0, Math.round(Number(activeUsersByDay[key] || 0)));
+    const label = dayDate.toLocaleDateString(locale, {
+      day: 'numeric',
+      month: 'short',
+      timeZone: 'UTC',
+    });
+
+    totalMessagesInRange += messagesCount;
+    if (messagesCount > peakMessages) {
+      peakMessages = messagesCount;
+      peakDate = label;
+    }
+
+    points.push({
+      date: key,
+      label,
+      messages: messagesCount,
+      activeUsers: activeCount,
+    });
+  }
+
+  return {
+    days,
+    totalMessagesInRange,
+    peakMessages,
+    peakDate,
+    avgMessagesPerDay: Number((totalMessagesInRange / days).toFixed(1)),
+    activeUsersInRange: Math.max(0, Math.round(Number(activeUsersInRange || 0))),
+    points,
+  };
+}
+

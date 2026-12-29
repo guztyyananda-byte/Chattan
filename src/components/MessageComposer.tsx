@@ -9,6 +9,7 @@ import {
   Paperclip,
   Plus,
   Smile,
+  Sparkles,
   Square,
   X,
 } from 'lucide-react';
@@ -20,7 +21,19 @@ import {
   isImageMime,
   type ChatMessage,
 } from '../utils/chatLogic';
-import { unlockAudio } from '../utils/sound';
+import {
+  AI_QUICK_PROMPTS,
+  insertAiMention,
+  parseAiMention,
+  shouldShowAiAutocomplete,
+} from '../utils/aiMention';
+import {
+  classifyKeyKind,
+  playMechKeySound,
+  unlockAudio,
+  type SoundPreferences,
+} from '../utils/sound';
+import { LiveWaveformCanvas } from './LiveWaveformCanvas';
 
 const QUICK_EMOJIS = [
   '👍', '😄', '🙏', '🔥', '🎉', '✅',
@@ -41,6 +54,8 @@ interface MessageComposerProps {
   uploading?: boolean;
   isGroupRoom?: boolean;
   enterToSend?: boolean;
+  soundPrefs?: SoundPreferences;
+  doNotDisturb?: boolean;
   onCancelReply: () => void;
   onSend: (text: string, attachment?: File | null, opts?: { isViewOnce?: boolean; messageType?: string }) => void;
   onTypingChange: (isTyping: boolean) => void;
@@ -57,6 +72,8 @@ export function MessageComposer({
   uploading,
   isGroupRoom,
   enterToSend = true,
+  soundPrefs,
+  doNotDisturb = false,
   onCancelReply,
   onSend,
   onTypingChange,
@@ -78,6 +95,7 @@ export function MessageComposer({
   const [attachment, setAttachment] = useState<SelectedAttachment | null>(null);
   const [recording, setRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -86,6 +104,7 @@ export function MessageComposer({
   const typingStopTimerRef = useRef<number | null>(null);
   const lastTypingEmitRef = useRef(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordAudioCtxRef = useRef<AudioContext | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
   const recordTimerRef = useRef<number | null>(null);
 
@@ -135,6 +154,10 @@ export function MessageComposer({
     return () => {
       if (typingStopTimerRef.current) window.clearTimeout(typingStopTimerRef.current);
       if (recordTimerRef.current) window.clearInterval(recordTimerRef.current);
+      if (recordAudioCtxRef.current) {
+        void recordAudioCtxRef.current.close().catch(() => undefined);
+        recordAudioCtxRef.current = null;
+      }
       if (attachment?.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
     };
   }, [attachment?.previewUrl]);
@@ -221,6 +244,30 @@ export function MessageComposer({
           onFileError('Rekaman suara melebihi batas 2,5 MB.');
         }
       };
+      // Connect live microphone stream to AnalyserNode for real-time waveform bars.
+      const AudioCtxCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtxCtor) {
+        try {
+          const ctx = new AudioCtxCtor();
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => undefined);
+          }
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 128;
+          analyser.smoothingTimeConstant = 0.72;
+          source.connect(analyser);
+          recordAudioCtxRef.current = ctx;
+          setAnalyserNode(analyser);
+        } catch {
+          setAnalyserNode(null);
+        }
+      } else {
+        setAnalyserNode(null);
+      }
+
       recorderRef.current = recorder;
       recorder.start();
       setRecording(true);
@@ -238,6 +285,11 @@ export function MessageComposer({
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
     }
+    if (recordAudioCtxRef.current) {
+      void recordAudioCtxRef.current.close().catch(() => undefined);
+      recordAudioCtxRef.current = null;
+    }
+    setAnalyserNode(null);
     const rec = recorderRef.current;
     if (rec && rec.state !== 'inactive') {
       if (cancel) {
@@ -267,6 +319,21 @@ export function MessageComposer({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (
+      soundPrefs?.mechKeyboardEnabled &&
+      soundPrefs.enabled &&
+      !doNotDisturb &&
+      !e.nativeEvent.isComposing &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey
+    ) {
+      const kind = classifyKeyKind(e.key);
+      if (kind !== 'ignore') {
+        playMechKeySound(soundPrefs.mechKeyboardSwitch, kind, soundPrefs.mechKeyboardVolume);
+      }
+    }
+
     if (enterToSend && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       submitMessage();
@@ -274,9 +341,60 @@ export function MessageComposer({
   };
 
   const canSend = (Boolean(text.trim()) || Boolean(attachment)) && !disabled && !uploading;
+  const showAiAutocomplete = !disabled && shouldShowAiAutocomplete(text);
+  const aiMentionState = parseAiMention(text);
 
   return (
-    <div className="ios-glass border-t border-black/[0.08] dark:border-white/[0.1] px-3 py-2 sm:px-4 shrink-0 space-y-2">
+    <div className="relative ios-glass border-t border-black/[0.08] dark:border-white/[0.1] px-3 py-2 sm:px-4 shrink-0 space-y-2">
+      {/* Floating @ai Autocomplete & Quick Prompts */}
+      {showAiAutocomplete && (
+        <div className="rounded-[16px] border border-[#7C3AED]/25 dark:border-[#8B5CF6]/35 bg-white/95 dark:bg-[#1E1B33]/95 backdrop-blur-2xl p-2.5 shadow-xl animate-slide-down space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              const next = insertAiMention(text);
+              setText(next);
+              textareaRef.current?.focus();
+            }}
+            className="flex w-full items-center justify-between gap-2.5 rounded-[12px] bg-gradient-to-r from-[#5856D6]/12 via-[#7C3AED]/12 to-[#EC4899]/10 px-3 py-2 text-left hover:from-[#5856D6]/20 hover:to-[#EC4899]/18 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-gradient-to-br from-[#5856D6] via-[#7C3AED] to-[#EC4899] text-white shadow-sm">
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[13.5px] font-bold text-[#6D28D9] dark:text-[#C4B5FD]">@ai</span>
+                  <span className="text-[12.5px] font-semibold text-black dark:text-white">Obrol AI</span>
+                </div>
+                <div className="text-[11px] text-[#6D6D72] dark:text-[#AEAEB2] truncate">
+                  Tanya, rangkum obrolan, atau cari ide instan langsung di ruang ini
+                </div>
+              </div>
+            </div>
+            <span className="shrink-0 rounded-full bg-[#7C3AED]/15 px-2 py-0.5 text-[10px] font-semibold text-[#6D28D9] dark:text-[#C4B5FD]">
+              Enter
+            </span>
+          </button>
+
+          <div className="flex flex-wrap gap-1.5">
+            {AI_QUICK_PROMPTS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setText(`@ai ${item.prompt}`);
+                  textareaRef.current?.focus();
+                }}
+                className="rounded-full border border-[#7C3AED]/20 dark:border-[#8B5CF6]/30 bg-white dark:bg-[#2A2642] px-2.5 py-1 text-[11.5px] font-medium text-[#5B21B6] dark:text-[#DDD6FE] hover:bg-[#7C3AED]/10 cursor-pointer transition-colors"
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {replyTo && (
         <div className="flex items-center justify-between gap-2 rounded-[14px] bg-black/[0.05] dark:bg-white/[0.08] px-3.5 py-2 text-[13px] animate-slide-down">
           <div className="min-w-0 flex-1">
@@ -329,26 +447,35 @@ export function MessageComposer({
       )}
 
       {recording ? (
-        <div className="flex items-center justify-between gap-3 rounded-full bg-[#FF3B30]/10 dark:bg-[#FF453A]/15 border border-[#FF3B30]/30 px-4 h-10 animate-fade-in">
-          <div className="flex items-center gap-2 text-[13px] font-medium text-[#FF3B30] dark:text-[#FF453A]">
-            <span className="h-2.5 w-2.5 rounded-full bg-[#FF3B30] animate-pulse" />
-            <span>Merekam...</span>
+        <div
+          data-testid="voice-recording-bar"
+          className="flex items-center justify-between gap-2.5 sm:gap-3 rounded-full bg-[#FF3B30]/10 dark:bg-[#FF453A]/15 border border-[#FF3B30]/30 px-3 sm:px-3.5 h-11 animate-fade-in"
+        >
+          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#FF3B30] dark:text-[#FF453A] shrink-0">
+            <span className="h-2.5 w-2.5 rounded-full bg-[#FF3B30] animate-pulse shrink-0" aria-hidden="true" />
             <span className="font-mono tabular-nums">{formatCallDuration(recordSeconds)}</span>
           </div>
-          <div className="flex items-center gap-2">
+
+          <div className="min-w-0 flex-1 flex items-center px-1">
+            <LiveWaveformCanvas analyser={analyserNode} active={recording} />
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => stopVoiceRecord(true)}
-              className="rounded-full px-3 py-1 text-[13px] text-[#3C3C43] dark:text-[#EBEBF5] hover:bg-black/5 cursor-pointer"
+              aria-label="Batalkan rekaman suara"
+              className="inline-flex h-8 items-center rounded-full px-2.5 sm:px-3 text-[12.5px] font-medium text-[#3C3C43] dark:text-[#EBEBF5] hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer whitespace-nowrap"
             >
               Batal
             </button>
             <button
               type="button"
               onClick={() => stopVoiceRecord(false)}
-              className="inline-flex items-center gap-1 rounded-full ios-accent-bg px-3 py-1 text-[12.5px] font-semibold text-white cursor-pointer"
+              aria-label="Kirim pesan suara"
+              className="inline-flex h-8 items-center gap-1 rounded-full ios-accent-bg px-3 text-[12.5px] font-semibold text-white cursor-pointer whitespace-nowrap shadow-xs active:scale-95 transition-transform"
             >
-              <Square className="h-3 w-3 fill-current" /> Kirim
+              <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" /> Kirim
             </button>
           </div>
         </div>
@@ -414,7 +541,22 @@ export function MessageComposer({
           </div>
 
           {/* Authentic iMessage pill input wrapper */}
-          <div className="flex flex-1 min-w-0 items-end gap-1.5 rounded-[22px] border border-black/[0.14] dark:border-white/[0.18] bg-white/95 dark:bg-[#1C1C1E]/95 pl-3.5 pr-1.5 py-1 transition-all focus-within:border-black/25 dark:focus-within:border-white/30">
+          <div
+            className={`flex flex-1 min-w-0 items-end gap-1.5 rounded-[22px] border bg-white/95 dark:bg-[#1C1C1E]/95 pl-3.5 pr-1.5 py-1 transition-all ${
+              aiMentionState.hasMention
+                ? 'border-[#7C3AED]/60 ring-2 ring-[#7C3AED]/18'
+                : 'border-black/[0.14] dark:border-white/[0.18] focus-within:border-black/25 dark:focus-within:border-white/30'
+            }`}
+          >
+            {aiMentionState.hasMention && (
+              <span
+                title="Pesan ini akan dijawab otomatis oleh Obrol AI"
+                className="mb-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-gradient-to-r from-[#5856D6] to-[#7C3AED] px-2 py-0.5 text-[10.5px] font-bold text-white shadow-xs"
+              >
+                <Sparkles className="h-2.5 w-2.5" aria-hidden="true" />
+                AI
+              </span>
+            )}
             <textarea
               ref={textareaRef}
               rows={1}
@@ -425,9 +567,27 @@ export function MessageComposer({
               onKeyDown={handleKeyDown}
               onBlur={stopTyping}
               aria-label={`Tulis pesan ke ${roomName}`}
-              placeholder="iMessage · Tulis pesan..."
+              placeholder="iMessage · Ketik @ai untuk tanya AI..."
               className="flex-1 min-w-0 min-h-[30px] max-h-[128px] resize-none bg-transparent py-1 text-[15px] leading-[22px] text-black dark:text-white placeholder:text-[#8E8E93] focus:outline-none disabled:opacity-50"
             />
+
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => {
+                setText((prev) => (parseAiMention(prev).hasMention ? prev : insertAiMention(prev)));
+                textareaRef.current?.focus();
+              }}
+              title="Sebut @ai untuk tanya Asisten AI"
+              aria-label="Masukkan @ai"
+              className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors cursor-pointer ${
+                aiMentionState.hasMention
+                  ? 'bg-[#7C3AED]/15 text-[#7C3AED] dark:text-[#C4B5FD]'
+                  : 'text-[#8E8E93] hover:bg-[#7C3AED]/10 hover:text-[#7C3AED] dark:hover:text-[#C4B5FD]'
+              }`}
+            >
+              <Sparkles className="h-4.5 w-4.5" aria-hidden="true" />
+            </button>
 
             <div ref={emojiContainerRef} className="relative shrink-0">
               <button

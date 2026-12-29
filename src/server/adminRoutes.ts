@@ -1,22 +1,35 @@
 import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
-import { desc, eq, sql } from 'drizzle-orm';
+import { asc, desc, eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   adminCredentials,
+  adminSupportMessages,
   messages,
   roomMembers,
   rooms,
   userLocations,
+  userReports,
   userSessions,
   users,
 } from '../db/schema.ts';
 import {
+  createPinRateLimiter,
+  hashAdminPinAsync,
+  verifyAdminPinAsync,
+  verifyEnvPasscode,
+} from '../lib/adminPinCrypto.ts';
+import { validateLoginPinInput, validateNewAdminPin } from '../utils/adminPin.ts';
+import { isValidSupportThreadToken } from '../utils/supportChat.ts';
+import {
   issueAdminSessionToken,
   verifyAdminSessionToken,
   verifyAuthToken,
+  type AdminSessionSource,
 } from '../lib/session.ts';
 import {
+  buildDailyAnalyticsSeries,
+  parseAnalyticsDays,
   validateAdminUserPatch,
   type AdminUserDTO,
   type AdminUserRole,
@@ -29,54 +42,25 @@ interface AdminRouteDeps {
 
 interface AdminRequest extends Request {
   adminUsername?: string;
+  adminSource?: AdminSessionSource;
 }
 
-const SCRYPT_KEY_LEN = 64;
-const LOGIN_WINDOW_MS = 5 * 60 * 1000;
-const LOGIN_MAX_ATTEMPTS = 15;
-const failedLoginBuckets = new Map<string, { count: number; resetAt: number }>();
+const ADMIN_CREDENTIAL_USERNAME = 'admin';
+const adminPinLimiter = createPinRateLimiter({ maxAttempts: 5, windowMs: 15 * 60_000 });
 
 function getEnvAdminPasscode(): string {
   return (process.env['ADMIN_PASSCODE'] || '').trim();
 }
 
-function hashPasswordScrypt(password: string, saltHex: string): Buffer {
-  return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), SCRYPT_KEY_LEN);
+function getClientIpKey(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  const firstFwd = Array.isArray(fwd) ? fwd[0] : typeof fwd === 'string' ? fwd.split(',')[0] : '';
+  return (firstFwd || req.ip || req.socket.remoteAddress || 'unknown').trim().slice(0, 80);
 }
 
-function safeEqualStrings(a: string, b: string): boolean {
-  const hashA = crypto.createHash('sha256').update(a).digest();
-  const hashB = crypto.createHash('sha256').update(b).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
-function getClientKey(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0]!.trim();
-  }
-  return req.ip || 'unknown';
-}
-
-function checkLoginRateLimit(key: string): boolean {
-  const now = Date.now();
-  const bucket = failedLoginBuckets.get(key);
-  if (!bucket || now > bucket.resetAt) return true;
-  return bucket.count < LOGIN_MAX_ATTEMPTS;
-}
-
-function recordFailedLogin(key: string): void {
-  const now = Date.now();
-  const existing = failedLoginBuckets.get(key);
-  if (!existing || now > existing.resetAt) {
-    failedLoginBuckets.set(key, { count: 1, resetAt: now + LOGIN_WINDOW_MS });
-  } else {
-    existing.count += 1;
-  }
-}
-
-function clearFailedLogin(key: string): void {
-  failedLoginBuckets.delete(key);
+function getAdminOwnerEmail(): string {
+  const configured = (process.env['ADMIN_OWNER_EMAIL'] || '').trim().toLowerCase();
+  return configured || 'guztyyananda@gmail.com';
 }
 
 function toSafeRole(role: string | null | undefined): AdminUserRole {
@@ -111,7 +95,7 @@ function mapUserRowToDto(
   };
 }
 
-async function requireAdmin(
+export async function requireAdmin(
   req: AdminRequest,
   res: Response,
   next: NextFunction,
@@ -127,15 +111,17 @@ async function requireAdmin(
     return;
   }
 
-  // 1) Check dedicated HMAC-signed admin token (from /api/admin/login or /api/admin/setup)
+  // 1) Check dedicated HMAC-signed admin session token (from /api/admin/sso-login or /api/admin/pin-login)
   const adminPrincipal = verifyAdminSessionToken(token);
   if (adminPrincipal) {
     req.adminUsername = adminPrincipal.username;
+    req.adminSource = adminPrincipal.source;
     next();
     return;
   }
 
   // 2) Allow signed-in app user whose database role is explicitly 'admin'
+  //    or whose verified Google email matches the app owner email
   try {
     const userPrincipal = await verifyAuthToken(token);
     if (userPrincipal) {
@@ -146,6 +132,19 @@ async function requireAdmin(
         .limit(1);
       if (row && row.role === 'admin' && !row.isSuspended) {
         req.adminUsername = row.displayName;
+        req.adminSource = 'sso';
+        next();
+        return;
+      }
+      const isVerifiedOwner =
+        userPrincipal.authProvider === 'google' &&
+        Boolean(userPrincipal.emailVerified) &&
+        Boolean(userPrincipal.email) &&
+        userPrincipal.email!.trim().toLowerCase() === getAdminOwnerEmail() &&
+        !row?.isSuspended;
+      if (isVerifiedOwner) {
+        req.adminUsername = row?.displayName || userPrincipal.displayName;
+        req.adminSource = 'sso';
         next();
         return;
       }
@@ -158,236 +157,361 @@ async function requireAdmin(
 }
 
 export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
-  // Status check (never leaks hashes, salts, or env values). DB row takes precedence over env fallback.
-  app.get('/api/admin/status', async (_req, res) => {
+  // Public PIN status (returns only booleans & timestamp — never hashes or salts)
+  app.get('/api/admin/pin/status', async (_req, res) => {
     try {
-      const [existing] = await db
-        .select({ username: adminCredentials.username })
+      const envOverride = Boolean(getEnvAdminPasscode());
+      const [row] = await db
+        .select({ id: adminCredentials.id, updatedAt: adminCredentials.updatedAt })
         .from(adminCredentials)
+        .where(eq(adminCredentials.username, ADMIN_CREDENTIAL_USERNAME))
         .limit(1);
-      if (existing) {
-        res.json({ configured: true, source: 'db', usernameHint: existing.username });
-        return;
-      }
-      const envPasscode = getEnvAdminPasscode();
-      if (envPasscode) {
-        res.json({ configured: true, source: 'env', usernameHint: 'admin' });
-        return;
-      }
-      res.json({ configured: false, source: 'none', usernameHint: null });
+      const hasDbPin = Boolean(row);
+      res.json({
+        configured: envOverride || hasDbPin,
+        needsSetup: !envOverride && !hasDbPin,
+        envOverride,
+        updatedAt: row?.updatedAt ? row.updatedAt.toISOString() : null,
+      });
     } catch (err) {
-      console.error('GET /api/admin/status error:', err);
-      res.status(500).json({ error: 'Gagal memeriksa status admin.' });
+      console.error('GET /api/admin/pin/status error:', err);
+      res.status(500).json({ error: 'Gagal memeriksa status keamanan PIN admin.' });
     }
   });
 
-  // One-time first-run admin credential claim (locked once claimed or when ADMIN_PASSCODE env is set)
-  app.post('/api/admin/setup', async (req, res) => {
+  // One-time first-run PIN setup (locks permanently once DB row exists or ADMIN_PASSCODE env is set)
+  app.post('/api/admin/pin/setup', async (req, res) => {
     try {
       if (getEnvAdminPasscode()) {
         res.status(409).json({
-          error: 'Password admin sudah diatur melalui variabel lingkungan server.',
+          error: 'PIN Admin sudah diatur melalui variabel lingkungan server (ADMIN_PASSCODE).',
         });
         return;
       }
-      const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : 'admin';
-      const username = rawUsername.slice(0, 60) || 'admin';
-      const password =
-        typeof req.body?.pin === 'string'
-          ? req.body.pin.trim()
-          : typeof req.body?.password === 'string'
-            ? req.body.password.trim()
-            : '';
 
-      if (password.length < 6 || password.length > 256) {
-        res.status(400).json({ error: 'Kode PIN admin harus terdiri dari 6 hingga 256 karakter.' });
+      const checked = validateNewAdminPin(
+        String(req.body?.pin ?? ''),
+        req.body?.confirmPin !== undefined ? String(req.body.confirmPin) : undefined,
+      );
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
         return;
       }
 
-      const salt = crypto.randomBytes(16).toString('hex');
-      const passwordHash = hashPasswordScrypt(password, salt).toString('hex');
-
-      const claimed = await db.transaction(async (tx) => {
-        const existingRows = await tx
-          .select({ id: adminCredentials.id })
-          .from(adminCredentials)
-          .limit(1);
-        if (existingRows.length > 0) {
-          return false;
-        }
-        await tx.insert(adminCredentials).values({
-          username,
-          passwordHash,
+      const { hash, salt } = await hashAdminPinAsync(checked.pin);
+      const [inserted] = await db
+        .insert(adminCredentials)
+        .values({
+          username: ADMIN_CREDENTIAL_USERNAME,
+          passwordHash: hash,
           salt,
-        });
-        return true;
-      });
+          claimedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .onConflictDoNothing({ target: adminCredentials.username })
+        .returning({ username: adminCredentials.username, updatedAt: adminCredentials.updatedAt });
 
-      if (!claimed) {
+      if (!inserted) {
         res.status(409).json({
-          error: 'Akun admin sudah pernah dibuat. Silakan masuk dengan password yang ada.',
+          error: 'PIN Admin sudah pernah diatur. Silakan masuk dengan PIN atau akun Google Admin.',
         });
         return;
       }
 
-      const token = issueAdminSessionToken({ username, source: 'db' });
-      res.status(201).json({ token, admin: { username, source: 'db' } });
+      const token = issueAdminSessionToken({ username: inserted.username, source: 'pin' });
+      res.status(201).json({
+        token,
+        admin: { username: inserted.username, source: 'pin' },
+        updatedAt: inserted.updatedAt.toISOString(),
+      });
     } catch (err) {
-      console.error('POST /api/admin/setup error:', err);
-      res.status(500).json({ error: 'Gagal menyiapkan akun admin.' });
+      console.error('POST /api/admin/pin/setup error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan PIN admin pertama.' });
     }
   });
 
-  // Admin login
-  app.post('/api/admin/login', async (req, res) => {
-    const clientKey = getClientKey(req);
-    if (!checkLoginRateLimit(clientKey)) {
+  // Verify Admin PIN via env override or PostgreSQL scrypt hash (rate-limited)
+  app.post('/api/admin/pin-login', async (req, res) => {
+    const ipKey = `pin-login:${getClientIpKey(req)}`;
+    const rate = adminPinLimiter.check(ipKey);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
       res.status(429).json({
-        error: 'Terlalu banyak percobaan masuk gagal. Silakan tunggu beberapa menit.',
+        error: `Terlalu banyak percobaan PIN gagal. Coba lagi dalam ${Math.ceil(rate.retryAfterSec / 60)} menit.`,
+        retryAfterSec: rate.retryAfterSec,
       });
       return;
     }
 
+    const parsed = validateLoginPinInput(req.body?.pin);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+
     try {
-      const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
-      const password =
-        typeof req.body?.pin === 'string'
-          ? req.body.pin.trim()
-          : typeof req.body?.password === 'string'
-            ? req.body.password.trim()
-            : '';
-      if (!password) {
-        res.status(400).json({ error: 'Masukkan kode PIN admin.' });
-        return;
-      }
-
-      const [cred] = await db.select().from(adminCredentials).limit(1);
-      if (cred) {
-        const candidateBuf = hashPasswordScrypt(password, cred.salt);
-        const storedBuf = Buffer.from(cred.passwordHash, 'hex');
-        const passwordOk =
-          candidateBuf.length === storedBuf.length &&
-          crypto.timingSafeEqual(candidateBuf, storedBuf);
-        const usernameOk =
-          !rawUsername || rawUsername.toLowerCase() === cred.username.toLowerCase();
-
-        if (!passwordOk || !usernameOk) {
-          recordFailedLogin(clientKey);
-          res.status(401).json({ error: 'Kode PIN admin tidak cocok.' });
-          return;
-        }
-
-        clearFailedLogin(clientKey);
-        const token = issueAdminSessionToken({ username: cred.username, source: 'db' });
-        res.json({ token, admin: { username: cred.username, source: 'db' } });
-        return;
-      }
-
       const envPasscode = getEnvAdminPasscode();
+      let valid = false;
+      let username = ADMIN_CREDENTIAL_USERNAME;
+
       if (envPasscode) {
-        if (!safeEqualStrings(password, envPasscode)) {
-          recordFailedLogin(clientKey);
-          res.status(401).json({ error: 'Kode PIN admin salah.' });
+        valid = verifyEnvPasscode(parsed.pin, envPasscode);
+      } else {
+        const [cred] = await db
+          .select({
+            username: adminCredentials.username,
+            passwordHash: adminCredentials.passwordHash,
+            salt: adminCredentials.salt,
+          })
+          .from(adminCredentials)
+          .where(eq(adminCredentials.username, ADMIN_CREDENTIAL_USERNAME))
+          .limit(1);
+
+        if (!cred) {
+          res.status(409).json({
+            error: 'PIN Admin belum diatur. Buat PIN pertama terlebih dahulu.',
+            needsSetup: true,
+          });
           return;
         }
-        clearFailedLogin(clientKey);
-        const username = rawUsername || 'admin';
-        const token = issueAdminSessionToken({ username, source: 'env' });
-        res.json({ token, admin: { username, source: 'env' } });
+        username = cred.username;
+        valid = await verifyAdminPinAsync(parsed.pin, cred.passwordHash, cred.salt);
+      }
+
+      if (!valid) {
+        const failure = adminPinLimiter.recordFailure(ipKey);
+        if (failure.blocked) {
+          res.setHeader('Retry-After', String(failure.retryAfterSec));
+          res.status(429).json({
+            error: `PIN salah terlalu sering. Akses dikunci sementara (${Math.ceil(failure.retryAfterSec / 60)} menit).`,
+            retryAfterSec: failure.retryAfterSec,
+          });
+          return;
+        }
+        res.status(401).json({
+          error: `PIN Admin salah. Sisa percobaan: ${failure.remaining}.`,
+          remainingAttempts: failure.remaining,
+        });
         return;
       }
 
-      res.status(409).json({
-        error: 'Akun admin belum dibuat. Silakan buat akun admin pertama terlebih dahulu.',
-      });
+      adminPinLimiter.reset(ipKey);
+      const token = issueAdminSessionToken({ username, source: 'pin' });
+      res.json({ token, admin: { username, source: 'pin' } });
     } catch (err) {
-      console.error('POST /api/admin/login error:', err);
-      res.status(500).json({ error: 'Gagal memproses login admin.' });
+      console.error('POST /api/admin/pin-login error:', err);
+      res.status(500).json({ error: 'Gagal memverifikasi PIN admin.' });
     }
   });
 
-  // Authenticated in-panel Admin PIN change (requires current PIN verification)
-  app.post('/api/admin/change-pin', requireAdmin, async (req: AdminRequest, res) => {
-    const clientKey = `pin-change:${getClientKey(req)}`;
-    if (!checkLoginRateLimit(clientKey)) {
-      res.status(429).json({
-        error: 'Terlalu banyak percobaan gagal. Silakan tunggu beberapa menit.',
+  // Protected PIN security metadata for Admin Dashboard
+  app.get('/api/admin/pin/security', requireAdmin, async (req: AdminRequest, res) => {
+    try {
+      const envOverride = Boolean(getEnvAdminPasscode());
+      const [row] = await db
+        .select({ updatedAt: adminCredentials.updatedAt, claimedAt: adminCredentials.claimedAt })
+        .from(adminCredentials)
+        .where(eq(adminCredentials.username, ADMIN_CREDENTIAL_USERNAME))
+        .limit(1);
+
+      res.json({
+        sessionSource: req.adminSource || 'sso',
+        configured: envOverride || Boolean(row),
+        envOverride,
+        algorithm: envOverride ? 'env' : 'scrypt',
+        updatedAt: row?.updatedAt ? row.updatedAt.toISOString() : null,
+        claimedAt: row?.claimedAt ? row.claimedAt.toISOString() : null,
       });
+    } catch (err) {
+      console.error('GET /api/admin/pin/security error:', err);
+      res.status(500).json({ error: 'Gagal memuat info keamanan PIN.' });
+    }
+  });
+
+  // Protected route to set or rotate Admin PIN in PostgreSQL using async scrypt + random salt
+  app.post('/api/admin/pin/update', requireAdmin, async (req: AdminRequest, res) => {
+    try {
+      if (getEnvAdminPasscode()) {
+        res.status(409).json({
+          error:
+            'PIN saat ini dikunci oleh variabel server ADMIN_PASSCODE. Hapus/ubah variabel tersebut di pengaturan server untuk mengatur PIN via PostgreSQL.',
+        });
+        return;
+      }
+
+      const newPinCheck = validateNewAdminPin(
+        String(req.body?.newPin ?? ''),
+        req.body?.confirmPin !== undefined ? String(req.body.confirmPin) : undefined,
+      );
+      if (!newPinCheck.ok) {
+        res.status(400).json({ error: newPinCheck.error });
+        return;
+      }
+
+      // Require current PIN confirmation when authenticated via PIN session (SSO owner can reset forgotten PIN)
+      if (req.adminSource !== 'sso') {
+        const ipKey = `pin-update:${getClientIpKey(req)}`;
+        const rate = adminPinLimiter.check(ipKey);
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSec));
+          res.status(429).json({
+            error: `Terlalu banyak percobaan PIN saat ini gagal. Coba lagi dalam ${Math.ceil(rate.retryAfterSec / 60)} menit.`,
+            retryAfterSec: rate.retryAfterSec,
+          });
+          return;
+        }
+
+        const currentParsed = validateLoginPinInput(req.body?.currentPin);
+        if (!currentParsed.ok) {
+          res.status(400).json({ error: 'Masukkan PIN saat ini untuk konfirmasi.' });
+          return;
+        }
+
+        const [existingCred] = await db
+          .select({
+            passwordHash: adminCredentials.passwordHash,
+            salt: adminCredentials.salt,
+          })
+          .from(adminCredentials)
+          .where(eq(adminCredentials.username, ADMIN_CREDENTIAL_USERNAME))
+          .limit(1);
+
+        if (existingCred) {
+          const ok = await verifyAdminPinAsync(
+            currentParsed.pin,
+            existingCred.passwordHash,
+            existingCred.salt,
+          );
+          if (!ok) {
+            const failure = adminPinLimiter.recordFailure(ipKey);
+            res.status(failure.blocked ? 429 : 401).json({
+              error: failure.blocked
+                ? `PIN saat ini salah terlalu sering. Coba lagi dalam ${Math.ceil(failure.retryAfterSec / 60)} menit.`
+                : `PIN saat ini tidak cocok. Sisa percobaan: ${failure.remaining}.`,
+            });
+            return;
+          }
+          adminPinLimiter.reset(ipKey);
+        }
+      }
+
+      const now = new Date();
+      const { hash, salt } = await hashAdminPinAsync(newPinCheck.pin);
+
+      const [saved] = await db
+        .insert(adminCredentials)
+        .values({
+          username: ADMIN_CREDENTIAL_USERNAME,
+          passwordHash: hash,
+          salt,
+          claimedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: adminCredentials.username,
+          set: {
+            passwordHash: hash,
+            salt,
+            updatedAt: now,
+          },
+        })
+        .returning({ updatedAt: adminCredentials.updatedAt });
+
+      res.json({
+        ok: true,
+        algorithm: 'scrypt',
+        updatedAt: saved?.updatedAt ? saved.updatedAt.toISOString() : now.toISOString(),
+      });
+    } catch (err) {
+      console.error('POST /api/admin/pin/update error:', err);
+      res.status(500).json({ error: 'Gagal memperbarui PIN admin di PostgreSQL.' });
+    }
+  });
+
+  // Server-verified Admin SSO login (requires verified owner Google email or existing DB admin role)
+  app.post('/api/admin/sso-login', async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Silakan masuk dengan akun Google admin terlebih dahulu.' });
+      return;
+    }
+    const bearer = authHeader.slice('Bearer '.length).trim();
+    if (!bearer) {
+      res.status(401).json({ error: 'Token akun tidak valid.' });
       return;
     }
 
     try {
-      const currentPin = typeof req.body?.currentPin === 'string' ? req.body.currentPin.trim() : '';
-      const newPin = typeof req.body?.newPin === 'string' ? req.body.newPin.trim() : '';
-      const confirmPin =
-        typeof req.body?.confirmPin === 'string' ? req.body.confirmPin.trim() : newPin;
-
-      if (!currentPin) {
-        res.status(400).json({ error: 'Masukkan kode PIN saat ini.' });
-        return;
-      }
-      if (newPin.length < 6 || newPin.length > 256) {
-        res.status(400).json({ error: 'PIN baru harus terdiri dari 6 hingga 256 karakter.' });
-        return;
-      }
-      if (newPin !== confirmPin) {
-        res.status(400).json({ error: 'Konfirmasi PIN baru tidak cocok.' });
-        return;
-      }
-      if (safeEqualStrings(currentPin, newPin)) {
-        res.status(400).json({ error: 'PIN baru harus berbeda dari PIN saat ini.' });
+      const principal = await verifyAuthToken(bearer);
+      if (!principal) {
+        res.status(401).json({ error: 'Sesi akun tidak valid. Silakan masuk kembali.' });
         return;
       }
 
-      const [existing] = await db.select().from(adminCredentials).limit(1);
-      let currentOk = false;
-      if (existing) {
-        const candidateBuf = hashPasswordScrypt(currentPin, existing.salt);
-        const storedBuf = Buffer.from(existing.passwordHash, 'hex');
-        currentOk =
-          candidateBuf.length === storedBuf.length &&
-          crypto.timingSafeEqual(candidateBuf, storedBuf);
-      } else {
-        const envPasscode = getEnvAdminPasscode();
-        if (envPasscode) {
-          currentOk = safeEqualStrings(currentPin, envPasscode);
-        }
-      }
+      const [existing] = await db
+        .select({
+          id: users.id,
+          displayName: users.displayName,
+          role: users.role,
+          isSuspended: users.isSuspended,
+        })
+        .from(users)
+        .where(eq(users.uid, principal.uid))
+        .limit(1);
 
-      if (!currentOk) {
-        recordFailedLogin(clientKey);
-        res.status(401).json({ error: 'PIN saat ini tidak cocok.' });
+      if (existing?.isSuspended) {
+        res.status(403).json({ error: 'Akun ini sedang ditangguhkan.' });
         return;
       }
 
-      const nextSalt = crypto.randomBytes(16).toString('hex');
-      const nextHash = hashPasswordScrypt(newPin, nextSalt).toString('hex');
-      const nextUsername = existing?.username || req.adminUsername || 'admin';
+      const isDbAdmin = existing?.role === 'admin';
+      const isVerifiedOwner =
+        principal.authProvider === 'google' &&
+        Boolean(principal.emailVerified) &&
+        Boolean(principal.email) &&
+        principal.email!.trim().toLowerCase() === getAdminOwnerEmail();
 
-      if (existing) {
-        await db
-          .update(adminCredentials)
-          .set({
-            passwordHash: nextHash,
-            salt: nextSalt,
-            updatedAt: new Date(),
-          })
-          .where(eq(adminCredentials.id, existing.id));
-      } else {
-        await db.insert(adminCredentials).values({
-          username: nextUsername,
-          passwordHash: nextHash,
-          salt: nextSalt,
+      if (!isDbAdmin && !isVerifiedOwner) {
+        res.status(403).json({
+          error: 'Akun ini belum memiliki izin Admin. Silakan masuk dengan akun Google pemilik.',
         });
+        return;
       }
 
-      clearFailedLogin(clientKey);
-      clearFailedLogin(getClientKey(req));
-      const token = issueAdminSessionToken({ username: nextUsername, source: 'db' });
-      res.json({ ok: true, token, admin: { username: nextUsername, source: 'db' } });
+      let adminName = existing?.displayName || principal.displayName || 'admin';
+      if (isVerifiedOwner && existing && existing.role !== 'admin') {
+        const [updated] = await db
+          .update(users)
+          .set({ role: 'admin', isVerified: true, lastSeenAt: new Date() })
+          .where(eq(users.id, existing.id))
+          .returning({ displayName: users.displayName });
+        if (updated?.displayName) adminName = updated.displayName;
+      } else if (isVerifiedOwner && !existing) {
+        const [inserted] = await db
+          .insert(users)
+          .values({
+            uid: principal.uid,
+            email: principal.email,
+            displayName: (principal.displayName || 'Admin').slice(0, 80),
+            avatarUrl: principal.avatarUrl,
+            authProvider: principal.authProvider,
+            role: 'admin',
+            isVerified: true,
+            lastSeenAt: new Date(),
+          })
+          .onConflictDoUpdate({
+            target: users.uid,
+            set: { role: 'admin', isVerified: true, lastSeenAt: new Date() },
+          })
+          .returning({ displayName: users.displayName });
+        if (inserted?.displayName) adminName = inserted.displayName;
+      }
+
+      const token = issueAdminSessionToken({ username: adminName, source: 'sso' });
+      res.json({ token, admin: { username: adminName, source: 'sso' } });
     } catch (err) {
-      console.error('POST /api/admin/change-pin error:', err);
-      res.status(500).json({ error: 'Gagal memperbarui PIN admin.' });
+      console.error('POST /api/admin/sso-login error:', err);
+      res.status(500).json({ error: 'Gagal memverifikasi akses admin.' });
     }
   });
 
@@ -440,6 +564,7 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
 
       res.json({
         adminUsername: req.adminUsername || 'admin',
+        adminSource: req.adminSource || 'sso',
         stats,
         users: userDtos,
         serverTime: new Date().toISOString(),
@@ -447,6 +572,86 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
     } catch (err) {
       console.error('GET /api/admin/overview error:', err);
       res.status(500).json({ error: 'Gagal memuat data pengguna.' });
+    }
+  });
+
+  // Real-time daily analytics for Admin Panel Recharts (daily messages & active users)
+  app.get('/api/admin/analytics', requireAdmin, async (req, res) => {
+    try {
+      const days = parseAnalyticsDays(req.query['days']);
+      const lang = req.query['lang'] === 'en' ? 'en' : 'id';
+      const now = new Date();
+      const startUtc = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) -
+          (days - 1) * 86_400_000,
+      );
+      const startIso = startUtc.toISOString();
+
+      const [dailyMsgResult, dailyActiveResult, rangeActiveResult] = await Promise.all([
+        db.execute<{ day: string; count: number }>(sql`
+          SELECT to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+                 COUNT(*)::int AS count
+          FROM messages
+          WHERE created_at >= ${startIso}::timestamptz
+          GROUP BY 1
+          ORDER BY 1 ASC
+        `),
+        db.execute<{ day: string; count: number }>(sql`
+          WITH activity AS (
+            SELECT to_char(date_trunc('day', m.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+                   m.user_id
+            FROM messages m
+            WHERE m.created_at >= ${startIso}::timestamptz
+            UNION
+            SELECT to_char(date_trunc('day', u.last_seen_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+                   u.id AS user_id
+            FROM users u
+            WHERE u.last_seen_at >= ${startIso}::timestamptz
+            UNION
+            SELECT to_char(date_trunc('day', s.last_active_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
+                   s.user_id
+            FROM user_sessions s
+            WHERE s.last_active_at >= ${startIso}::timestamptz
+          )
+          SELECT day, COUNT(DISTINCT user_id)::int AS count
+          FROM activity
+          GROUP BY day
+          ORDER BY day ASC
+        `),
+        db.execute<{ count: number }>(sql`
+          WITH activity AS (
+            SELECT user_id FROM messages WHERE created_at >= ${startIso}::timestamptz
+            UNION
+            SELECT id AS user_id FROM users WHERE last_seen_at >= ${startIso}::timestamptz
+            UNION
+            SELECT user_id FROM user_sessions WHERE last_active_at >= ${startIso}::timestamptz
+          )
+          SELECT COUNT(DISTINCT user_id)::int AS count FROM activity
+        `),
+      ]);
+
+      const messageMap: Record<string, number> = {};
+      for (const row of dailyMsgResult.rows) {
+        if (row.day) messageMap[String(row.day)] = Number(row.count || 0);
+      }
+      const activeMap: Record<string, number> = {};
+      for (const row of dailyActiveResult.rows) {
+        if (row.day) activeMap[String(row.day)] = Number(row.count || 0);
+      }
+      const activeUsersInRange = Number(rangeActiveResult.rows[0]?.count || 0);
+
+      const analytics = buildDailyAnalyticsSeries(
+        days,
+        messageMap,
+        activeMap,
+        activeUsersInRange,
+        now,
+        lang,
+      );
+      res.json(analytics);
+    } catch (err) {
+      console.error('GET /api/admin/analytics error:', err);
+      res.status(500).json({ error: 'Gagal memuat analitik aktivitas.' });
     }
   });
 
@@ -708,6 +913,229 @@ export function registerAdminRoutes(app: Express, deps: AdminRouteDeps): void {
     } catch (err) {
       console.error('DELETE /api/admin/users/:userId error:', err);
       res.status(500).json({ error: 'Gagal menghapus akun pengguna.' });
+    }
+  });
+
+  // List user reports submitted from contact profiles
+  app.get('/api/admin/reports', requireAdmin, async (_req, res) => {
+    try {
+      const [reportRows, allUsers] = await Promise.all([
+        db.select().from(userReports).orderBy(desc(userReports.createdAt)).limit(100),
+        db
+          .select({
+            id: users.id,
+            displayName: users.displayName,
+            username: users.username,
+            isSuspended: users.isSuspended,
+          })
+          .from(users),
+      ]);
+      const userMap = new Map(allUsers.map((u) => [u.id, u]));
+
+      const reports = reportRows.map((r) => {
+        const reporter = userMap.get(r.reporterId);
+        const target = userMap.get(r.targetUserId);
+        return {
+          id: r.id,
+          reporterId: r.reporterId,
+          reporterName: reporter?.displayName ?? `User #${r.reporterId}`,
+          targetUserId: r.targetUserId,
+          targetName: target?.displayName ?? `User #${r.targetUserId}`,
+          targetUsername: target?.username ?? null,
+          targetSuspended: Boolean(target?.isSuspended),
+          roomId: r.roomId,
+          reason: r.reason,
+          note: r.note,
+          status: r.status,
+          adminNote: r.adminNote,
+          createdAt: r.createdAt.toISOString(),
+          resolvedAt: r.resolvedAt ? r.resolvedAt.toISOString() : null,
+        };
+      });
+
+      const pendingCount = reports.filter((r) => r.status === 'pending').length;
+      res.json({ reports, pendingCount });
+    } catch (err) {
+      console.error('GET /api/admin/reports error:', err);
+      res.status(500).json({ error: 'Gagal memuat laporan pengguna.' });
+    }
+  });
+
+  // Update report review status
+  app.patch('/api/admin/reports/:reportId', requireAdmin, async (req, res) => {
+    try {
+      const reportId = Number(req.params['reportId']);
+      if (!Number.isInteger(reportId) || reportId <= 0) {
+        res.status(400).json({ error: 'ID laporan tidak valid.' });
+        return;
+      }
+      const nextStatus = String(req.body?.status ?? '');
+      if (!['pending', 'reviewed', 'resolved'].includes(nextStatus)) {
+        res.status(400).json({ error: 'Status laporan tidak valid.' });
+        return;
+      }
+      const adminNote =
+        typeof req.body?.adminNote === 'string' ? req.body.adminNote.trim().slice(0, 400) : undefined;
+
+      const [updated] = await db
+        .update(userReports)
+        .set({
+          status: nextStatus,
+          ...(adminNote !== undefined ? { adminNote } : {}),
+          resolvedAt: nextStatus === 'resolved' ? new Date() : null,
+        })
+        .where(eq(userReports.id, reportId))
+        .returning();
+
+      if (!updated) {
+        res.status(404).json({ error: 'Laporan tidak ditemukan.' });
+        return;
+      }
+      res.json({ ok: true, report: updated });
+    } catch (err) {
+      console.error('PATCH /api/admin/reports/:reportId error:', err);
+      res.status(500).json({ error: 'Gagal memperbarui status laporan.' });
+    }
+  });
+
+  // List first-page visitor Chat Admin & Report threads
+  app.get('/api/admin/support', requireAdmin, async (_req, res) => {
+    try {
+      const rows = await db
+        .select()
+        .from(adminSupportMessages)
+        .orderBy(asc(adminSupportMessages.createdAt))
+        .limit(500);
+
+      const map = new Map<
+        string,
+        {
+          threadToken: string;
+          senderName: string;
+          contactInfo: string;
+          category: string;
+          status: string;
+          lastMessage: string;
+          lastSenderRole: string;
+          updatedAt: string;
+          messageCount: number;
+          messages: Array<{
+            id: number;
+            senderRole: string;
+            senderName: string;
+            category: string;
+            body: string;
+            createdAt: string;
+          }>;
+        }
+      >();
+
+      for (const r of rows) {
+        const existing = map.get(r.threadToken);
+        const msgDto = {
+          id: r.id,
+          senderRole: r.senderRole,
+          senderName: r.senderName,
+          category: r.category,
+          body: r.body,
+          createdAt: r.createdAt.toISOString(),
+        };
+        if (!existing) {
+          map.set(r.threadToken, {
+            threadToken: r.threadToken,
+            senderName: r.senderRole === 'user' ? r.senderName : 'Pengunjung',
+            contactInfo: r.contactInfo,
+            category: r.category,
+            status: r.status,
+            lastMessage: r.body,
+            lastSenderRole: r.senderRole,
+            updatedAt: r.createdAt.toISOString(),
+            messageCount: 1,
+            messages: [msgDto],
+          });
+        } else {
+          if (r.senderRole === 'user') {
+            existing.senderName = r.senderName;
+            if (r.contactInfo) existing.contactInfo = r.contactInfo;
+            existing.category = r.category;
+          }
+          existing.status = r.status;
+          existing.lastMessage = r.body;
+          existing.lastSenderRole = r.senderRole;
+          existing.updatedAt = r.createdAt.toISOString();
+          existing.messageCount += 1;
+          existing.messages.push(msgDto);
+        }
+      }
+
+      const threads = Array.from(map.values()).sort(
+        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+      );
+      const openCount = threads.filter((t) => t.status === 'open').length;
+      res.json({ threads, openCount });
+    } catch (err) {
+      console.error('GET /api/admin/support error:', err);
+      res.status(500).json({ error: 'Gagal memuat pesan Chat Admin.' });
+    }
+  });
+
+  // Reply to a visitor support thread as Admin
+  app.post('/api/admin/support/:threadToken/reply', requireAdmin, async (req, res) => {
+    try {
+      const threadToken = String(req.params['threadToken'] || '').trim();
+      if (!isValidSupportThreadToken(threadToken)) {
+        res.status(400).json({ error: 'Token percakapan tidak valid.' });
+        return;
+      }
+      const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+      if (!body || body.length > 1000) {
+        res.status(400).json({ error: 'Balasan admin harus 1–1000 karakter.' });
+        return;
+      }
+      const [inserted] = await db
+        .insert(adminSupportMessages)
+        .values({
+          threadToken,
+          senderRole: 'admin',
+          senderName: 'Admin Obrol',
+          contactInfo: '',
+          category: 'chat',
+          body,
+          status: 'replied',
+        })
+        .returning();
+      await db
+        .update(adminSupportMessages)
+        .set({ status: 'replied' })
+        .where(eq(adminSupportMessages.threadToken, threadToken));
+      res.status(201).json({ ok: true, message: inserted });
+    } catch (err) {
+      console.error('POST /api/admin/support/:threadToken/reply error:', err);
+      res.status(500).json({ error: 'Gagal mengirim balasan admin.' });
+    }
+  });
+
+  // Mark a visitor support thread resolved/open
+  app.patch('/api/admin/support/:threadToken/status', requireAdmin, async (req, res) => {
+    try {
+      const threadToken = String(req.params['threadToken'] || '').trim();
+      if (!isValidSupportThreadToken(threadToken)) {
+        res.status(400).json({ error: 'Token percakapan tidak valid.' });
+        return;
+      }
+      const status = String(req.body?.status || '');
+      if (!['open', 'replied', 'resolved'].includes(status)) {
+        res.status(400).json({ error: 'Status percakapan tidak valid.' });
+        return;
+      }
+      await db
+        .update(adminSupportMessages)
+        .set({ status })
+        .where(eq(adminSupportMessages.threadToken, threadToken));
+      res.json({ ok: true, status });
+    } catch (err) {
+      console.error('PATCH /api/admin/support/:threadToken/status error:', err);
+      res.status(500).json({ error: 'Gagal memperbarui status percakapan.' });
     }
   });
 }
